@@ -114,4 +114,10 @@ class DeviceConditionPlanTest {
         assertEquals(2, DeviceConditionPlan.expectedDeliveries(tasks, event))
         assertEquals(0, DeviceConditionPlan.expectedDeliveries(emptyList(), event))
     }
+
+    @Test fun `the monitor is live only while the foreground service runs`() {
+        assertTrue(DeviceConditionPlan.monitorLive(monitorActive = true, serviceRunning = true))
+        assertEquals(false, DeviceConditionPlan.monitorLive(monitorActive = true, serviceRunning = false))
+        assertEquals(false, DeviceConditionPlan.monitorLive(monitorActive = false, serviceRunning = true))
+    }
 }

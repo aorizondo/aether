@@ -64,6 +64,9 @@ object DeviceConditionPlan {
         else -> FollowUp(Next.CONSTRAINT, if (previousRecheckMs == null) CONSTRAINT_RETRY_DELAY_MS else 0L)
     }
 
+    /** The live monitor counts only while it runs and the foreground service really keeps this process alive. */
+    fun monitorLive(monitorActive: Boolean, serviceRunning: Boolean): Boolean = monitorActive && serviceRunning
+
     /** The monitor's re-arm replaces pending work (a 3 to 12 h re-check) but never cancels work that is running. */
     fun rearmReplaces(running: Boolean): Boolean = !running
 
@@ -210,10 +213,19 @@ class DeviceConditionWorker(context: Context, params: WorkerParameters) : Corout
         val state = DeviceState.of(applicationContext)
         val actual = DeviceProbe.isTrue(applicationContext, condition)
         // The one decision: only a new transition to true is published, whoever records it first.
-        if (state.record(condition, actual)) deliver(container, condition)
+        if (state.record(condition, actual)) {
+            var published = false
+            try {
+                deliver(container, condition) { published = true }
+            } finally {
+                // Cancelled or failed before the event was published: forget the true, so the next run delivers it.
+                if (!published) state.reset(condition, false)
+            }
+        }
         if (condition in DeviceConditionPlan.wanted(container.automation.repository.tasks.value)) {
-            // A live monitor only stretches the re-check to the longest wait: this process may be gone at any time.
-            val live = container.deviceEvents.isActive(condition.event)
+            // The monitor stretches the re-check to the longest wait only while the foreground service keeps this process alive.
+            val live = DeviceConditionPlan.monitorLive(
+                container.deviceEvents.isActive(condition.event), com.aether.app.automation.EventListenerService.running)
             val previous = inputData.getLong(KEY_RECHECK_MS, 0L).takeIf { it > 0 }
             DeviceConditionScheduler.followUp(applicationContext, condition, DeviceConditionPlan.followUp(actual, previous, live))
         } else {
@@ -222,7 +234,7 @@ class DeviceConditionWorker(context: Context, params: WorkerParameters) : Corout
         return Result.success()
     }
 
-    private suspend fun deliver(container: com.aether.app.AppContainer, condition: DeviceCondition) {
+    private suspend fun deliver(container: com.aether.app.AppContainer, condition: DeviceCondition, onPublished: () -> Unit) {
         val watches = container.eventWatches
         val bus = container.appEvents
         // Wait for the first reconcile and for every app watch to be subscribed, or a published event is missed.
@@ -247,13 +259,13 @@ class DeviceConditionWorker(context: Context, params: WorkerParameters) : Corout
         }
         // Every matching watch reports the event id once its sinks returned; none matching means nothing to wait for.
         val expected = DeviceConditionPlan.expectedDeliveries(container.automation.repository.tasks.value, event)
-        if (expected == 0) { bus.publish(event); return }
+        if (expected == 0) { bus.publish(event); onPublished(); return }
         var id: String? = null
         var seen = 0
         // Subscribe to the hand-off signal before publishing; the controller reports it after the sinks returned.
         withTimeoutOrNull(DELIVERY_WAIT_MS) {
             watches.delivered
-                .onSubscription { id = bus.publish(event) }
+                .onSubscription { id = bus.publish(event); onPublished() }
                 .first { delivered ->
                     delivered.server == AppEvents.SERVER && delivered.event == condition.event &&
                         delivered.eventId == id && ++seen >= expected

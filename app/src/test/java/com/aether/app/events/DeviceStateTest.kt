@@ -77,4 +77,11 @@ class DeviceStateTest {
         // Charging already, so a later observation of true is no transition.
         assertFalse(state.record(charging, true))
     }
+
+    @Test fun `a true that was never published is forgotten so the next run delivers it`() {
+        val state = DeviceState(Memory())
+        assertTrue(state.record(charging, true))
+        state.reset(charging, false)
+        assertTrue(state.record(charging, true))
+    }
 }

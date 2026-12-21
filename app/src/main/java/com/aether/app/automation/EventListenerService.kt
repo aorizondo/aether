@@ -61,6 +61,7 @@ internal class EventListenerService : Service() {
         val notification = notification(watchCount?.value ?: 0)
         if (Build.VERSION.SDK_INT >= 34) startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         else startForeground(ID, notification)
+        running = true
     }
 
     // stopSelf alone: the destroy removes the notification, and no stopForeground can race a new start.
@@ -81,6 +82,7 @@ internal class EventListenerService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        running = false
         scope.cancel()
         stopForeground(STOP_FOREGROUND_REMOVE)
         getSystemService(NotificationManager::class.java).cancel(ID)
@@ -107,6 +109,10 @@ internal class EventListenerService : Service() {
         const val CHANNEL = "event_listener"
         const val ID = 9141
         private const val ACTION_STOP = "com.aether.app.automation.EVENT_LISTENER_STOP"
+
+        /** True from a successful startForeground until onDestroy: this process is really kept alive by the service. */
+        @Volatile var running: Boolean = false
+            private set
 
         @Volatile private var watchCount: StateFlow<Int>? = null
         @Volatile private var serviceWanted: StateFlow<Boolean?>? = null

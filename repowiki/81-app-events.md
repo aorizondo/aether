@@ -143,7 +143,8 @@ else, are noticed only while Aether runs.
 - **Follow-up.** Enqueued with `APPEND_OR_REPLACE` under the same unique name, only while the
   condition is still wanted (`DeviceConditionPlan.followUp`). Actual true: a work without constraint
   that looks again whether the condition ended; the delay is 3 h and doubles up to 12 h while it
-  stays true (`recheckMs` input data). While the live monitor runs in this process the delay is the
+  stays true (`recheckMs` input data). While the live monitor runs in this process and the listener foreground service
+  is really running (`EventListenerService.running`, set after startForeground) the delay is the
   12 h maximum, never "none": nothing guarantees the process lives on (the foreground service can be
   refused on Android 12+ or stopped). When the monitor sees the condition end it calls
   `DeviceConditionScheduler.rearm`: constraint work that REPLACEs a pending re-check, but keeps work
@@ -244,3 +245,5 @@ extend `EventWatchControllerTest` (separate caps, `serviceWanted`), `PluginAutom
 - Android 14+ cached-process queuing (device test with the listener service on and off).
 - `automation.finished` for PROMPT actions means "started".
 - Subagent follow-up runs can emit `run.finished` twice per turn.
+
+A worker cancelled or failed after `record` returned true but before it published resets the stored value to false, so the next run delivers that start.
