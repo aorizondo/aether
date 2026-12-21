@@ -105,7 +105,7 @@ object PluginAdapter {
     private fun isNative(manifest: JsonObject): Boolean =
         manifest.keys.none { it in claudeKeys } && manifest["skills"].let { it == null || it is JsonArray } &&
             manifest["hooks"].let { it == null || it is JsonArray } &&
-            listOf("skills", "instructions", "mcp", "hooks", "agents", "commandHooks").any { it in manifest }
+            listOf("skills", "instructions", "mcp", "hooks", "agents", "commandHooks", "automations").any { it in manifest }
 
     private class Plan(val root: File) {
         var name = ""; var version = ""; var description = ""; var author = ""; var homepage = ""; var format = ""
@@ -118,13 +118,14 @@ object PluginAdapter {
         val bins = linkedSetOf<String>()
         val settings = linkedMapOf<String, JsonObject>()
         val notes = mutableListOf<String>()
+        val automations = mutableListOf<JsonObject>()
         var hooks: JsonElement? = null
         var entry: String? = null
         val taken = mutableSetOf<String>()
         private val generated get() = root.resolve(".aether").apply { mkdirs() }
 
         fun empty() = skills.isEmpty() && instructions.isEmpty() && mcp.isEmpty() && agents.isEmpty() && commandHooks.isEmpty() && hooks == null &&
-            languageServers.isEmpty() && bins.isEmpty()
+            languageServers.isEmpty() && bins.isEmpty() && automations.isEmpty()
 
         fun meta(manifest: JsonObject) {
             manifest["name"].str()?.takeIf { name.isBlank() }?.let { name = it }
@@ -145,6 +146,7 @@ object PluginAdapter {
             (manifest["lsp"] as? JsonObject)?.forEach { (key, value) -> (value as? JsonObject)?.let { languageServers[key] = it } }
             bins += manifest["bin"].paths().map(::clean)
             (manifest["settings"] as? JsonObject)?.forEach { (key, value) -> (value as? JsonObject)?.let { settings[key] = it } }
+            (manifest["automations"] as? JsonArray)?.forEach { (it as? JsonObject)?.let(automations::add) }
         }
         private val declared = mutableSetOf<String>()
         fun claude(manifest: JsonObject, label: String, fromEntry: Boolean = false) {
@@ -420,6 +422,7 @@ object PluginAdapter {
                 val ownBins = bins.distinct().filter { inside(root, it)?.isDirectory == true }
                 if (ownBins.isNotEmpty()) put("bin", buildJsonArray { ownBins.forEach { add(it) } })
                 if (settings.isNotEmpty()) put("settings", JsonObject(settings))
+                if (automations.isNotEmpty()) put("automations", JsonArray(automations))
                 if (notes.isNotEmpty()) put("notes", buildJsonArray { notes.distinct().forEach { add(it.take(300)) } })
             }
             val target = root.resolve("plugin.json")

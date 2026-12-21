@@ -74,6 +74,9 @@ object WorkspaceTrust {
                 plugin.commands.forEach { append("${it.event}\u0000${it.type}\u0000${it.matcher}\u0000${it.timeout}\u0000${it.command}\n") }
                 lsp.sortedBy { it.name }.forEach { append("lsp ${it.name}\u0000${it.command}\u0000${it.args}\u0000${it.env}\n") }
                 bins.sorted().forEach { append("bin $it\n") }
+                plugin.automations.sortedBy { it.id }.forEach {
+                    append("automation ${json.encodeToString(com.aether.app.automation.PluginAutomationDef.serializer(), it)}\n")
+                }
             }
             out += TrustItem("plugin:${plugin.name}", TrustItemKind.PLUGIN, plugin.name, sha256(body),
                 listOf(plugin.hooks.sorted().joinToString(", "), lsp.joinToString(", ") { it.name.substringAfter(':') })

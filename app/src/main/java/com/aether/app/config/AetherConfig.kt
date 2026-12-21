@@ -25,7 +25,7 @@ data class ConfigCommandHook(val event: String, val command: String, val matcher
     val type: String = "command")
 /** [options] are the plugin's settings, given to its hooks as CLAUDE_PLUGIN_OPTION_<NAME>. */
 data class ConfigPlugin(val name: String, val script: String, val hooks: Set<String>, val commands: List<ConfigCommandHook> = emptyList(), val root: String = "",
-    val options: Map<String, String> = emptyMap())
+    val options: Map<String, String> = emptyMap(), val automations: List<com.aether.app.automation.PluginAutomationDef> = emptyList())
 /** A language server a plugin ships. [extensions] maps a file extension such as .ts to its language id. */
 data class ConfigLanguageServer(val name: String, val plugin: String, val command: String, val args: List<String>, val extensions: Map<String, String>,
     val env: Map<String, String>, val root: String, val initializationOptions: JsonObject? = null)
@@ -402,11 +402,15 @@ class AetherConfigLoader(
                     ConfigCommandHook(event, body, hook["matcher"]?.string().orEmpty(),
                         hook["timeout"]?.json?.jsonPrimitive?.intOrNull?.coerceIn(1, 3600) ?: if (type == "command") 60 else 30, source, type)
                 }
+                // Automations only validate here; code files are read when the user approves them.
+                val automations = runCatching {
+                    com.aether.app.plugins.PluginManifest.automations(java.io.File(folder ?: "/nonexistent"), manifest["automations"]?.json)
+                }.getOrElse { stagedWarnings += "Plugin $name: ${it.message}"; emptyList() }
                 if (hooks.isNotEmpty() || commands.isNotEmpty()) {
                     val script = if (hooks.isEmpty()) "" else path(manifest["entry"] ?: error("$manifestPath needs an entry for hooks.")).let { read(it.first, it.second, MAX_FILE) }
                     // Command hooks need the plugin's real folder; prompt hooks do not.
-                    stagedPlugin = ConfigPlugin(name, script, hooks, commands.filter { folder != null || it.type != "command" }, folder.orEmpty(), options)
-                } else if (options.isNotEmpty() || stagedBins.isNotEmpty()) stagedPlugin = ConfigPlugin(name, "", emptySet(), emptyList(), folder.orEmpty(), options)
+                    stagedPlugin = ConfigPlugin(name, script, hooks, commands.filter { folder != null || it.type != "command" }, folder.orEmpty(), options, automations)
+                } else if (options.isNotEmpty() || stagedBins.isNotEmpty() || automations.isNotEmpty()) stagedPlugin = ConfigPlugin(name, "", emptySet(), emptyList(), folder.orEmpty(), options, automations)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 sources.remove(id)

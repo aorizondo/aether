@@ -160,6 +160,40 @@ class PluginManagerTest {
             assertTrue(fails { PluginManifest.inspect(root) }.contains("literal bundle-relative"))
         }
     }
+    private fun automationBundle(automations: String): File {
+        val root = tmp.newFolder()
+        file(root, "automations/inbox.js", "const r = await tools.beeper.list_chats({}); return {send: {prompt: 'new'}};")
+        file(root, "plugin.json", """{"name":"auto","version":"1","automations":$automations}""")
+        return root
+    }
+    @Test fun `automations are validated counted as content and listed by name`() {
+        val contents = PluginManifest.inspect(automationBundle("""[
+            {"id":"inbox","name":"Watch inbox","trigger":{"type":"event","server":"beeper","event":"message.received"},
+             "action":{"type":"code","codeFile":"automations/inbox.js"}},
+            {"id":"morning","name":"Morning","trigger":{"type":"cron","cron":"0 9 * * 1-5"},"action":{"type":"prompt","prompt":"Summarize"}},
+            {"id":"poll","name":"Poll","trigger":{"type":"every","every":"2 hours"},"action":{"type":"shell","command":"true"}}]"""))
+        assertEquals(listOf("Watch inbox", "Morning", "Poll"), contents.automations)
+        assertFalse(contents.warnings.any { it.contains("automations") })
+    }
+    @Test fun `invalid automations fail inspection`() {
+        val prompt = """"action":{"type":"prompt","prompt":"x"}"""
+        val cron = """"trigger":{"type":"cron","cron":"0 9 * * *"}"""
+        listOf(
+            """[{"id":"Bad_Id","name":"n",$cron,$prompt}]""",
+            """[{"id":"a","name":"n",$cron,$prompt},{"id":"a","name":"m",$cron,$prompt}]""",
+            """[{"id":"a","name":"n","trigger":{"type":"at","at":"in 20 minutes"},$prompt}]""",
+            """[{"id":"a","name":"n","trigger":{"type":"every","every":"5 minutes"},$prompt}]""",
+            """[{"id":"a","name":"n",$cron,"action":{"type":"code","codeFile":"../outside.js"}}]""",
+            """[{"id":"a","name":"n",$cron,"action":{"type":"code","codeFile":"automations/missing.js"}}]""",
+            """[{"id":"a","name":"n",$cron,"action":{"type":"shell"}}]""",
+            """[{"id":"a",$cron,$prompt}]""",
+        ).forEach { automations -> fails { PluginManifest.inspect(automationBundle(automations)) } }
+    }
+    @Test fun `automation code that uses forbidden constructs fails inspection`() {
+        val root = automationBundle("""[{"id":"a","name":"n","trigger":{"type":"manual"},"action":{"type":"code","codeFile":"automations/inbox.js"}}]""")
+        file(root, "automations/inbox.js", "eval('1')")
+        assertTrue(fails { PluginManifest.inspect(root) }.contains("eval"))
+    }
     @Test fun `install enable disable and uninstall change only owned contributions`() {
         val storage = tmp.newFolder(); val workspace = tmp.newFolder()
         file(workspace, "aether.jsonc", "// untouched user file\n{}")

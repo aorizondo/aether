@@ -73,6 +73,16 @@ class PluginFormatsTest {
         assertTrue(manifest.contains("{env:DOCS_TOKEN}"))
     }
 
+    @Test fun `native manifest automations are carried through the adapter`() {
+        val root = tmp.newFolder()
+        file(root, "automations/watch.js", "return {done: true};")
+        file(root, "plugin.json", """{"name":"auto","version":"1","automations":[
+            {"id":"watch","name":"Watch","trigger":{"type":"manual"},"action":{"type":"code","codeFile":"automations/watch.js"}}]}""")
+        val contents = adapt(root)
+        assertEquals(listOf("Watch"), contents.automations)
+        assertEquals("Aether", contents.format)
+    }
+
     @Test fun `loose skill folders and rules files become a bundle`() {
         val skills = tmp.newFolder()
         file(skills, "deep/nested/frontend-design/SKILL.md", skill("frontend-design"))

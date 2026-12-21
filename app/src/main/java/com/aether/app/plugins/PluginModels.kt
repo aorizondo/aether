@@ -1,5 +1,10 @@
 package com.aether.app.plugins
 
+import com.aether.app.automation.ActionType
+import com.aether.app.automation.AutomationSpec
+import com.aether.app.automation.PluginAutomationAction
+import com.aether.app.automation.PluginAutomationDef
+import com.aether.app.codemode.CodeScan
 import com.aether.app.config.ConfigDocument
 import com.aether.app.config.ConfigValidation
 import com.aether.app.config.AetherConfig
@@ -57,6 +62,8 @@ data class PluginContents(
     val runtimes: List<String> = emptyList(),
     val languageServers: List<String> = emptyList(),
     val settings: List<String> = emptyList(),
+    /** Names of the automations the plugin declares; they stay pending until the user approves them. */
+    val automations: List<String> = emptyList(),
 )
 
 data class PreparedPlugin(val token: String, val root: File, val origin: PluginOrigin, val revision: String,
@@ -72,12 +79,72 @@ data class PluginListing(val name: String, val description: String, val version:
 /** Inspect the actual bundle; registry descriptions alone never establish compatibility. */
 object PluginManifest {
     val known = setOf("name", "version", "description", "author", "homepage", "entry", "hooks", "skills", "instructions", "mcp",
-        "agents", "commandHooks", "format", "notes", "lsp", "bin", "settings")
+        "agents", "commandHooks", "format", "notes", "lsp", "bin", "settings", "automations")
     /** JS hooks only see the events they could always see; command, prompt and agent hooks get every event. */
     val hookNames = setOf("session.start", "message.received", "prompt.before", "tool.before", "tool.after", "session.end")
     val commandHookNames get() = com.aether.app.config.HookEvents.all
     val hookTypes = setOf("command", "prompt", "agent")
     private val agentName = Regex("[a-zA-Z0-9_-]{1,64}")
+    private val automationId = Regex("[a-z0-9][a-z0-9-]{0,63}")
+    private const val MAX_AUTOMATIONS = 32
+    private const val MAX_AUTOMATION_CODE = 64 * 1024
+
+    /**
+     * Reads and validates a manifest's `automations` array. Triggers are checked by [AutomationSpec] against a fixed clock, so
+     * a plugin can never declare an `at` trigger. A `codeFile` must exist inside [root] and pass [CodeScan].
+     */
+    fun automations(root: File, field: JsonElement?): List<PluginAutomationDef> {
+        if (field == null || field is JsonNull) return emptyList()
+        require(field is JsonArray) { "automations must be an array." }
+        require(field.size <= MAX_AUTOMATIONS) { "A plugin may declare at most $MAX_AUTOMATIONS automations." }
+        fun JsonObject.text(key: String): String? {
+            val value = this[key] ?: return null
+            if (value is JsonNull) return null
+            require(value is JsonPrimitive && value.isString) { "Automation field '$key' must be a string." }
+            return value.content
+        }
+        val seen = mutableSetOf<String>()
+        return field.map { item ->
+            val entry = item as? JsonObject ?: error("Each automation must be an object.")
+            val id = entry.text("id").orEmpty()
+            require(automationId.matches(id)) { "Automation ids need 1 to 64 lowercase letters, digits or '-': $id" }
+            require(seen.add(id)) { "Automation id declared twice: $id" }
+            val name = entry.text("name")?.trim().orEmpty()
+            require(name.isNotEmpty() && name.length <= 120 && name.none { it.isISOControl() }) { "Automation $id needs a name of up to 120 characters." }
+            val trigger = entry["trigger"] as? JsonObject ?: error("Automation $id needs a trigger object.")
+            require(trigger.text("type")?.lowercase() != "at") { "Automation $id: plugins cannot use an 'at' trigger. Use every, cron, event or manual." }
+            try {
+                AutomationSpec.parseTrigger(trigger, 0L, java.time.ZoneOffset.UTC)
+            } catch (e: IllegalArgumentException) {
+                throw IllegalArgumentException("Automation $id: ${e.message}")
+            }
+            val action = entry["action"] as? JsonObject ?: error("Automation $id needs an action object.")
+            val type = when (action.text("type")?.lowercase()) {
+                "prompt" -> ActionType.PROMPT
+                "code" -> ActionType.CODE
+                "shell" -> ActionType.SHELL
+                else -> error("Automation $id: the action type must be prompt, code or shell.")
+            }
+            val prompt = action.text("prompt")?.takeIf { it.isNotBlank() }
+            val codeFile = action.text("codeFile")?.takeIf { it.isNotBlank() }
+            val command = action.text("command")?.takeIf { it.isNotBlank() }
+            when (type) {
+                ActionType.PROMPT -> require(prompt != null) { "Automation $id: a prompt action needs a prompt." }
+                ActionType.SHELL -> require(command != null) { "Automation $id: a shell action needs a command." }
+                ActionType.CODE -> {
+                    require(codeFile != null) { "Automation $id: a code action needs a codeFile." }
+                    val source = path(root, codeFile)
+                    require(source.isFile) { "Automation $id: missing code file $codeFile" }
+                    val scan = CodeScan.scan(text(source, MAX_AUTOMATION_CODE))
+                    require(scan.errors.isEmpty()) { "Automation $id: $codeFile is not allowed: ${scan.errors.joinToString("; ")}" }
+                }
+            }
+            val expires = entry.text("expires")
+            if (expires != null) require(runCatching { java.time.Instant.parse(expires) }.isSuccess) { "Automation $id: expires must be an ISO instant such as 2027-01-01T00:00:00Z." }
+            PluginAutomationDef(id, name, trigger,
+                PluginAutomationAction(type, prompt, codeFile, command, action["args"]?.takeIf { it !is JsonNull }), expires)
+        }
+    }
 
     fun path(root: File, relative: String): File {
         require(relative.isNotBlank() && !relative.startsWith('/') && '\\' !in relative && ':' !in relative && '\u0000' !in relative &&
@@ -170,9 +237,10 @@ object PluginManifest {
         val lsp = value["lsp"]?.fields?.keys.orEmpty().toList()
         val bins = paths("bin").onEach { require(componentPath(root, it).isDirectory) { "Plugin bin folder is missing: $it" } }
         val settings = value["settings"]?.fields?.keys.orEmpty().toList()
+        val automations = automations(root, value["automations"]?.json)
         require(instructions.isNotEmpty() || skillNames.isNotEmpty() || mcp?.fields?.isNotEmpty() == true || hooks.isNotEmpty() ||
-            commandHooks.isNotEmpty() || agents.isNotEmpty() || lsp.isNotEmpty() || bins.isNotEmpty()) {
-            "The plugin declares no instructions, skills, agents, MCP servers, language servers or hooks."
+            commandHooks.isNotEmpty() || agents.isNotEmpty() || lsp.isNotEmpty() || bins.isNotEmpty() || automations.isNotEmpty()) {
+            "The plugin declares no instructions, skills, agents, MCP servers, language servers, hooks or automations."
         }
         value["notes"]?.items.orEmpty().mapNotNull { it.string() }.forEach { warnings += it }
         val runtimes = PluginRuntimes.detect(root, value)
@@ -184,7 +252,7 @@ object PluginManifest {
         }
         return PluginContents(name, version, description, instructions, skillNames.sorted(), mcp?.fields?.keys.orEmpty().toList(),
             hooks, needsRuntime, warnings.distinct(), agents.sorted(), commandHooks, value["format"]?.string() ?: "Aether", runtimes,
-            lsp, settings)
+            lsp, settings, automations.map { it.name })
     }
 
     fun digest(root: File): String {
