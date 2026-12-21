@@ -242,7 +242,7 @@ internal class AutomationRunner(private val c: AppContainer, private val manager
         // A PROMPT occurrence whose wake was already handed over (the run was cut off before it was recorded) counts as
         // fired: the detached agent run is going, so a retry must not deliver or queue a second wake.
         val alreadyStarted = action.type == ActionType.PROMPT && task.startedOccurrence == occurrence
-        if (action.type == ActionType.PROMPT && !alreadyStarted) repository.updateTask(id) { it.copy(startedOccurrence = occurrence) }
+        // startedOccurrence is recorded by the wake path right before the agent run starts.
         val result = try {
             when (action.type) {
                 ActionType.PROMPT -> if (alreadyStarted) ActionResult(FireOutcome.FIRED, null, "The agent was already started for this run.")

@@ -51,4 +51,6 @@
     <string name="automation_approval_args">Arguments</string>
     <string name="automation_approval_no_args">No arguments</string>
     <string name="automation_section_plugin_problems">Plugin automation problems</string>
+    <string name="automation_approval_gone">This automation no longer exists.</string>
+    <string name="automation_review_in_app">Review this in the app</string>
 </resources>

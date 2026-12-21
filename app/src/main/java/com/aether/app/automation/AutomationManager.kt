@@ -165,6 +165,9 @@ class AutomationManager(private val c: AppContainer) {
         if (edited.needsModel() && (edited.providerId.isNullOrBlank() || edited.model.isNullOrBlank())) {
             val choice = defaultModelChoice() ?: throw IllegalArgumentException("Choose a model for this automation.")
             edited = edited.copy(providerId = choice.providerId, model = choice.model)
+        } else if (edited.effectiveAction.type == ActionType.CODE && (edited.providerId.isNullOrBlank() || edited.model.isNullOrBlank())) {
+            // Best effort: a code automation may send a prompt, which then needs a model; none configured is not an error.
+            runCatching { defaultModelChoice() }.getOrNull()?.let { edited = edited.copy(providerId = it.providerId, model = it.model) }
         }
         save(edited.copy(lifecycle = AutomationLifecycle.ACTIVE, enabled = true, approval = approvalFor(edited, System.currentTimeMillis())))
         return repository.task(id)

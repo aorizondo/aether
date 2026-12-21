@@ -395,7 +395,7 @@ internal class TelegramGateway(
         if (d.kind == "question" && d.options.isEmpty() && row.decisionKey == signature) return
         if (store.state.value.actions.any { it.sessionId == row.sessionId && it.turnId == snapshot.turnId && it.callId == d.callId &&
             it.kind == d.kind && it.extra == d.fingerprint && !it.consumed && it.expiresAt > now() }) return
-        val choices = when (d.kind) { "approval" -> listOf("Approve once" to "approve", "Deny" to "deny")
+        val choices = when (d.kind) { "approval" -> if (d.options == listOf("deny")) listOf("Deny" to "deny") else listOf("Approve once" to "approve", "Deny" to "deny")
             "environment" -> listOf("Install / repair" to "install", "Skip" to "skip")
             else -> d.options.take(12).map { it to it } }
         val actions = choices.map { (_, value) -> TelegramAction(kind = d.kind, value = value, extra = d.fingerprint, sessionId = row.sessionId,

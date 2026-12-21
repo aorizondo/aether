@@ -113,7 +113,8 @@ internal object WakeText {
         if (current == null || current == delivered) return null
         val blocks = current.blocks.filterNot { it in delivered.blocks }
         val dropped = current.dropped && !delivered.dropped
-        if (blocks.isEmpty() && !dropped) return null
+        // Only the drop flag left means no event data: a wake would carry the prompt alone and could repeat an earlier event.
+        if (blocks.isEmpty()) return null
         return current.copy(blocks = blocks, dropped = dropped, attempts = 0)
     }
 
@@ -181,7 +182,7 @@ internal class AgentWake(
         val task = repository.task(request.automationId)
             ?: return WakeResult(WakeStatus.FAILED, message = "The automation no longer exists.")
         val result = try {
-            start(task, WakeText.compose(request.prompt, request.eventBlock))
+            start(task, WakeText.compose(request.prompt, request.eventBlock), request.occurrence.takeIf { !retry })
         } catch (e: CancellationException) {
             throw e
         } catch (_: RunBusyException) {
@@ -203,10 +204,18 @@ internal class AgentWake(
         throw WakeBlocked(e.message ?: "The agent could not be started.")
     }
 
-    private suspend fun start(task: AutomationTask, text: String): WakeResult {
+    /** A task without its own model (a code automation that sends a prompt) uses the app's current default model. */
+    private suspend fun withDefaultModel(task: AutomationTask): AutomationTask {
+        if (!task.providerId.isNullOrBlank() && !task.model.isNullOrBlank()) return task
+        val choice = com.aether.app.data.ChatModelSelection.from(c.settings.settings.first(), c.providers.providers.first()).active
+            ?: return task
+        return task.copy(providerId = choice.providerId, model = choice.model)
+    }
+
+    private suspend fun start(task: AutomationTask, text: String, occurrence: String?): WakeResult {
         val fs = blocked { setup.workspaceFor(task) }
         blocked { setup.checkTrust(fs) }
-        val resolved = blocked { setup.resolveModel(task) }
+        val resolved = blocked { setup.resolveModel(withDefaultModel(task)) }
         val destination = task.targetSessionId
         if (destination != null) {
             blocked { setup.validateTarget(task, destination) }
@@ -216,6 +225,8 @@ internal class AgentWake(
         val permission = unattendedPermissionMode(settings.permissionMode.name, task)
         val sid = destination ?: blocked { setup.createChat(task) }
         val runId = UUID.randomUUID().toString()
+        // Marked just before the run starts, so a cancellation during the trust and model checks loses nothing (at most once).
+        if (occurrence != null && task.effectiveAction.type == ActionType.PROMPT) repository.updateTask(task.id) { it.copy(startedOccurrence = occurrence) }
         val started = c.runManager.startRun(sid, text, emptyList(), resolved.provider.copy(model = resolved.model), resolved.key,
             permission, AgentMode.ACT, settings.maxOutputTokens, settings.maxContextTokens, settings.thinkingLevel,
             settings.maxIterations, workspaceOverride = fs, notifyOnFinish = true, onlyIfIdle = true, automationRunId = runId)
@@ -272,7 +283,8 @@ internal class AgentWake(
         // A finished (DONE) automation still delivers what it queued, such as "remind me at 9"; only paused or unapproved ones drop it.
         // A wake queued by a manual run is still delivered when the automation was paused meanwhile.
         val dropped = task.effectiveLifecycle == AutomationLifecycle.PENDING_APPROVAL ||
-            task.effectiveLifecycle == AutomationLifecycle.PAUSED && !pending.manual
+            task.effectiveLifecycle == AutomationLifecycle.PAUSED && !pending.manual ||
+            task.approval?.fingerprint != AutomationFingerprint.of(task)
         if (dropped) {
             clearPending(id, pending)
             return AutomationOutcome.DONE

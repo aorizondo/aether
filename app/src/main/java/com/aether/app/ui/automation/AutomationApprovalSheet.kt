@@ -99,7 +99,9 @@ internal fun AutomationApprovalSheet(container: AppContainer, task: AutomationTa
                             projectName = project?.name ?: it.projectName, providerId = providerId, model = model)
                     }
                 }
-                if (result == null) error = uiContext.getString(R.string.automation_approval_changed) else onDismiss()
+                if (result == null) error = uiContext.getString(R.string.automation_approval_gone) else onDismiss()
+            } catch (e: IllegalStateException) {
+                error = uiContext.getString(R.string.automation_approval_changed)
             } catch (e: Exception) {
                 error = e.message ?: uiContext.getString(R.string.ui_something_went_wrong)
             } finally { busy = false }
@@ -181,7 +183,7 @@ internal fun AutomationApprovalSheet(container: AppContainer, task: AutomationTa
                 } else Text(projectName, style = MaterialTheme.typography.bodyMedium)
             }
             Field(uiContext.getString(R.string.automation_approval_model)) {
-                if (needsModel && pending) {
+                if ((needsModel || action.type == ActionType.CODE) && pending) {
                     androidx.compose.foundation.layout.Box {
                         OutlinedButton(onClick = { modelMenu = true }) {
                             Text(model ?: uiContext.getString(R.string.settings_provider_choose_model_title))

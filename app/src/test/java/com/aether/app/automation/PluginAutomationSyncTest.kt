@@ -101,8 +101,24 @@ class PluginAutomationSyncTest {
         val kept = PluginAutomationSync.keysKept(listOf(a, b), "lint", null)
         assertEquals(setOf("plugin:global:lint:a"), kept)
         assertTrue(PluginAutomationSync.planPrune(listOf(a, b), kept + "plugin:p1:lint:b").isEmpty())
-        assertEquals(setOf("plugin:p1:lint:b"), PluginAutomationSync.keysKept(listOf(a, b), "lint", null, anyProjectScope = true))
+        assertEquals(setOf("plugin:p1:lint:b"), PluginAutomationSync.keysKept(listOf(a, b), "lint", "p1"))
         assertEquals(listOf(a.id), PluginAutomationSync.planPrune(listOf(a, b), setOf("plugin:p1:lint:b")))
+    }
+
+    @Test fun `an automation paused by a failed rebuild returns to pending when it builds again, a declined one stays paused`() {
+        val paused = approved(build(def())).copy(lifecycle = AutomationLifecycle.PAUSED, enabled = false, approval = null,
+            lastMessage = PluginAutomationSync.BROKEN_MESSAGE)
+        val plan = PluginAutomationSync.planSync(listOf(paused), listOf(build(def()))).single()
+        assertEquals(AutomationLifecycle.PENDING_APPROVAL, plan.lifecycle)
+        assertTrue(PluginAutomationSync.planSync(listOf(paused), listOf(build(def())), setOf(paused.projectId)).isEmpty())
+        val declined = paused.copy(lastMessage = null)
+        assertTrue(PluginAutomationSync.planSync(listOf(declined), listOf(build(def()))).isEmpty())
+    }
+
+    @Test fun `a broken automation with a queued wake is stopped even when already paused`() {
+        val stored = approved(build(def())).copy(lifecycle = AutomationLifecycle.PAUSED, enabled = false, approval = null,
+            pendingWake = PendingWake("p", 1))
+        assertEquals(listOf(stored), PluginAutomationSync.planBroken(listOf(stored), setOf("plugin:global:lint:a")))
     }
 
     @Test fun `a key is split into plugin and automation id`() {

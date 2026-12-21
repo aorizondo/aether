@@ -51,4 +51,6 @@
     <string name="automation_approval_args">Аргументы</string>
     <string name="automation_approval_no_args">Без аргументов</string>
     <string name="automation_section_plugin_problems">Проблемы автоматизаций плагинов</string>
+    <string name="automation_approval_gone">Эта автоматизация больше не существует.</string>
+    <string name="automation_review_in_app">Проверьте это в приложении</string>
 </resources>

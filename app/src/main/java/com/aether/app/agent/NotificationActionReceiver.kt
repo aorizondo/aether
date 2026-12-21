@@ -26,8 +26,11 @@ class NotificationActionReceiver : BroadcastReceiver() {
         val runManager = (context.applicationContext as? AetherApp)?.container?.runManager ?: return
 
         when (intent.action) {
-            ACTION_APPROVE -> runManager.approve(sessionId, rememberForSession = false)
-            ACTION_APPROVE_ALWAYS -> runManager.approve(sessionId, rememberForSession = true)
+            ACTION_APPROVE, ACTION_APPROVE_ALWAYS -> {
+                // A stale button must not approve a request whose full content is only visible in the app.
+                val pending = runManager.live(sessionId).value.pendingApproval
+                if (pending == null || !needsAppReview(pending)) runManager.approve(sessionId, rememberForSession = intent.action == ACTION_APPROVE_ALWAYS)
+            }
             ACTION_DENY -> runManager.deny(sessionId)
             ACTION_ENV_INSTALL -> runManager.approveEnvironmentInstall(sessionId)
             ACTION_ENV_SKIP -> runManager.denyEnvironmentInstall(sessionId)
@@ -42,6 +45,14 @@ class NotificationActionReceiver : BroadcastReceiver() {
     }
 
     companion object {
+        /** Longest preview a notification or message can be trusted to show in full. */
+        const val MAX_REMOTE_PREVIEW = 2_000
+
+        /** Approvals that must be reviewed in the app: automations, and anything too long to show in full remotely. */
+        fun needsAppReview(request: com.aether.app.agent.ApprovalRequest): Boolean =
+            request.grantKey.startsWith("automation:") || (request.diffPreview?.length ?: 0) > MAX_REMOTE_PREVIEW ||
+                request.call.argumentsJson.length > MAX_REMOTE_PREVIEW
+
         const val ACTION_APPROVE = "com.aether.app.action.APPROVE"
         const val ACTION_APPROVE_ALWAYS = "com.aether.app.action.APPROVE_ALWAYS"
         const val ACTION_DENY = "com.aether.app.action.DENY"

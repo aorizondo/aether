@@ -77,10 +77,9 @@ class PendingWakeMergeTest {
         delivered = WakeText.mergePending(delivered, "p", block(2), 2)
         delivered = WakeText.mergePending(delivered, "p", block(3), 3)
         val current = WakeText.mergePending(delivered, "p", block(4), 4)
-        val rest = WakeText.remainder(current, delivered)!!
-        assertTrue(rest.dropped)
-        assertTrue(rest.blocks.isEmpty())
-        assertNull(WakeText.remainder(rest.copy(), current.copy(dropped = true)))
+        // Only the drop flag is left: no wake goes out without event data.
+        assertTrue(current.dropped)
+        assertNull(WakeText.remainder(current, delivered))
     }
 
     @Test fun `a manual wake keeps its mark`() {
