@@ -23,6 +23,26 @@ object AutomationSpec {
     const val MIN_EVERY_MINUTES = 15
 
     private val DURATION = Regex("^(\\d+)\\s*([a-z]+)$")
+    private const val CRON_GAP_SAMPLES = 12
+
+    /** The smallest gap in minutes between the next few fire times of [cron] after [from]; null with fewer than two. */
+    fun minCronGapMinutes(cron: CronExpression, zone: ZoneId, from: ZonedDateTime = ZonedDateTime.now(zone)): Long? {
+        var previous = cron.next(from.withZoneSameInstant(zone)) ?: return null
+        var smallest: Long? = null
+        repeat(CRON_GAP_SAMPLES) {
+            val next = cron.next(previous) ?: return smallest
+            val gap = Duration.between(previous, next).toMinutes()
+            if (smallest == null || gap < smallest!!) smallest = gap
+            previous = next
+        }
+        return smallest
+    }
+
+    /** A message when [cron] fires more often than every [MIN_EVERY_MINUTES] minutes, otherwise null. */
+    fun cronTooFrequent(cron: CronExpression, zone: ZoneId, from: ZonedDateTime = ZonedDateTime.now(zone)): String? {
+        val gap = minCronGapMinutes(cron, zone, from) ?: return null
+        return if (gap < MIN_EVERY_MINUTES) "This cron schedule fires every $gap minute${if (gap == 1L) "" else "s"}. Use at least $MIN_EVERY_MINUTES minutes between runs." else null
+    }
 
     fun parseDuration(text: String): Duration {
         val match = DURATION.matchEntire(text.trim().lowercase())

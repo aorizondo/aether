@@ -48,11 +48,11 @@ class AutomationWorker(context: Context, params: WorkerParameters) : CoroutineWo
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            manager.repository.task(taskId)?.let { current ->
-                manager.repository.save(current.copy(lastStatus = AutomationStatus.BLOCKED,
-                    lastMessage = "Could not start in the background. Open the app and retry."))
-            }
-            return Result.failure(workDataOf("error" to (e.message ?: "Automation could not start")))
+            manager.repository.updateTask(taskId) { it.copy(lastStatus = AutomationStatus.BLOCKED,
+                lastMessage = "Could not start in the background. Open the app and retry.") }
+            // A timer fire or queued wake must stay armed: failing here would end the chain until the next app start.
+            return if (kind == KIND_DUE || kind == KIND_WAKE) Result.retry()
+            else Result.failure(workDataOf("error" to (e.message ?: "Automation could not start")))
         }
     }
 

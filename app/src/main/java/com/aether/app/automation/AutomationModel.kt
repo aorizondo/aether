@@ -1,5 +1,6 @@
 package com.aether.app.automation
 
+import com.aether.app.agent.PermissionMode
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -87,6 +88,32 @@ private fun strictness(mode: String): Int = when (mode) {
     "FULL_AUTO" -> 1
     "FULL_ACCESS" -> 0
     else -> 3 // unknown names are treated as the strictest
+}
+
+/**
+ * The permission mode of an unattended run: the stricter of the app setting and the automation's own mode. Plugin-declared
+ * and event-triggered automations without a mode of their own default to at most "confirm risky actions".
+ * Unparsable names count as the strictest. Shared by the wake path, the headless tool host and the legacy run loop.
+ */
+internal fun unattendedPermissionMode(appMode: String?, task: AutomationTask): PermissionMode {
+    val cap = task.permissionMode
+        ?: if (task.source?.kind == SourceKind.PLUGIN || task.effectiveTrigger.type == TriggerType.EVENT) PermissionMode.CONFIRM_RISKY.name else null
+    val name = stricterPermissionMode(appMode, cap) ?: return PermissionMode.CONFIRM_ALL
+    return runCatching { PermissionMode.valueOf(name) }.getOrDefault(PermissionMode.CONFIRM_ALL)
+}
+
+/** True when this occurrence already finished, so a retry or a duplicate fire must not run it again. */
+internal fun occurrenceFinished(lastFinished: String?, occurrence: String): Boolean = lastFinished != null && lastFinished == occurrence
+
+/** Legacy automations were approved when created; they are stamped once, and a later decline must stick. */
+internal fun needsLegacyApprovalStamp(task: AutomationTask, alreadyStamped: Boolean): Boolean =
+    !alreadyStamped && task.approval == null && task.source?.kind != SourceKind.PLUGIN
+
+/** Whether the action needs a provider and model of its own. */
+internal fun AutomationTask.needsModel(): Boolean = githubPush == null && when (effectiveAction.type) {
+    ActionType.PROMPT -> true
+    ActionType.CODE -> false
+    ActionType.SHELL -> effectiveAction.prompt != null
 }
 
 object AutomationFingerprint {

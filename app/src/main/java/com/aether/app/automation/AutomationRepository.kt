@@ -140,6 +140,11 @@ class AutomationRepository(context: Context) {
         if (prefs.getInt("schema", 0) != AutomationCodec.SCHEMA) prefs.edit().putInt("schema", AutomationCodec.SCHEMA).apply()
     }
 
+    /** Whether the one-time approval stamp of legacy automations already ran. */
+    internal fun legacyStamped(): Boolean = prefs.getBoolean("legacy_approval_stamped", false)
+
+    internal fun markLegacyStamped() { prefs.edit().putBoolean("legacy_approval_stamped", true).apply() }
+
     fun task(id: String): AutomationTask? = _tasks.value.firstOrNull { it.id == id }
 
     fun save(task: AutomationTask) = synchronized(lock) {

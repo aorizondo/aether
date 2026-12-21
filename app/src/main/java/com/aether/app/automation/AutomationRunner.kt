@@ -3,7 +3,9 @@ package com.aether.app.automation
 import com.aether.app.AppContainer
 import com.aether.app.RunResultNotification
 import com.aether.app.RunResultNotifications
+import com.aether.app.agent.PermissionMode
 import com.aether.app.codemode.CodeLimits
+import com.aether.app.tools.ShellPolicy
 import com.aether.app.tools.ShellTool
 import com.aether.app.tools.ToolContext
 import kotlinx.coroutines.CancellationException
@@ -187,6 +189,10 @@ internal class AutomationRunner(private val c: AppContainer, private val manager
             repository.updateTask(task.id) { it.copy(runCount = it.runCount + 1,
                 lastOutcome = if (failed) FireOutcome.FAILED else timing, failures = it.failures + if (failed) 1 else 0) }
         }
+        if (source == FireSource.DUE && task.effectiveTrigger.type == TriggerType.AT) {
+            // An at trigger fires once, like on the new path.
+            repository.updateTask(task.id) { it.copy(lifecycle = AutomationLifecycle.DONE, enabled = false, nextRunAt = null) }
+        }
         if (source == FireSource.DUE) repository.task(task.id)?.let { manager.scheduler.schedule(it) }
         return outcome
     }
@@ -212,6 +218,13 @@ internal class AutomationRunner(private val c: AppContainer, private val manager
         // Re-read under the lock: the previous run may have changed state, lifecycle or the schedule.
         val task = repository.task(id) ?: return
         val startedAt = System.currentTimeMillis()
+        // The read in fire() is older than the wait for this lock: lifecycle, expiry and approval may have changed since.
+        precheck(task, source, startedAt)?.let { return }
+        if (occurrenceFinished(task.lastFinishedOccurrence, occurrence)) {
+            // A retry of an occurrence that already ran must not run it again; only re-arm the chain.
+            if (source == FireSource.DUE) manager.scheduler.schedule(task)
+            return
+        }
         val trigger = task.effectiveTrigger
         val zone = ZoneId.systemDefault()
         val dueAt = if (source == FireSource.DUE) due ?: task.nextRunAt else null
@@ -256,8 +269,15 @@ internal class AutomationRunner(private val c: AppContainer, private val manager
                 lastMessage = message,
                 lastSessionId = result.sessionId ?: cur.lastSessionId,
                 state = if (result.commitState) result.state else cur.state,
+                // Recorded together with the next due, so a crash can neither repeat this occurrence nor lose the chain.
+                lastFinishedOccurrence = occurrence,
             )
-            if (ended) next.copy(lifecycle = AutomationLifecycle.DONE, enabled = false, nextRunAt = null) else next
+            when {
+                ended -> next.copy(lifecycle = AutomationLifecycle.DONE, enabled = false, nextRunAt = null)
+                dueAt != null && cur.effectiveLifecycle == AutomationLifecycle.ACTIVE && cur.effectiveTrigger == trigger ->
+                    next.copy(nextRunAt = AutomationTiming.nextDue(trigger, dueAt, startedAt, finishedAt, zone))
+                else -> next
+            }
         } ?: return
         recordHistory(repository, updated, startedAt, finishedAt, result.status ?: AutomationStatus.IDLE, message, result.sessionId)
         if (outcome == FireOutcome.FAILED) notify(updated, false, "Automation failed", message)
@@ -328,6 +348,13 @@ internal class AutomationRunner(private val c: AppContainer, private val manager
         val project = c.workspace.projects.first().firstOrNull { it.id == task.projectId }
             ?: return ActionResult.failed("Workspace was removed. Edit this automation.", status = AutomationStatus.BLOCKED)
         val fs = c.workspace.fsFor(project)
+        // Same guard as the agent's shell tool, unless the effective unattended mode is FULL_ACCESS.
+        val mode = unattendedPermissionMode(c.settings.settings.first().permissionMode.name, task)
+        if (mode != PermissionMode.FULL_ACCESS) {
+            ShellPolicy.denyReason(command, fs.shellRoot, fs.shellRoot, emptyList())?.let {
+                return ActionResult.failed("Command blocked: $it", status = AutomationStatus.BLOCKED)
+            }
+        }
         val timeoutSec = ((task.timeoutMs ?: 120_000L) / 1000).coerceIn(1, 600)
         val result = c.deviceAccess.traceTool(task.projectId, null) {
             ShellTool(c.linuxEnv, c.shellRouter).execute(buildJsonObject {

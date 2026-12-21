@@ -43,34 +43,35 @@ object HeadlessTools {
         val snapshot = c.mcp.configuration(fs)
         val config = c.mcp.approvedConfiguration(fs, snapshot)
         val settings = c.settings.settings.first()
-        val mode = effectiveMode(settings.permissionMode.name, task.permissionMode)
+        val mode = unattendedPermissionMode(settings.permissionMode.name, task)
         val leaseId = "automation-" + task.id + "-" + UUID.randomUUID()
-        val registry = try {
+        // From here on the lease is ours until the host owns it: every failure path releases it.
+        try {
             // c.registry is ToolRegistry.default(...) built once for the app; MCP tools are merged per workspace.
-            c.registry.withExtra(c.mcp.activeTools(fs, config, mode, leaseId))
+            val registry = c.registry.withExtra(c.mcp.activeTools(fs, config, mode, leaseId))
+            val skills = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                c.skills.forWorkspace(fs).configured(config).freeze()
+            }
+            val runContext = ConfigRunContext(config, skills)
+            val context = ToolContext(
+                workspace = fs,
+                sandboxOff = mode == PermissionMode.FULL_ACCESS,
+                sessionId = task.targetSessionId,
+                configuration = config,
+                skills = skills,
+            )
+            return HeadlessToolHost(
+                registry = registry,
+                context = context,
+                runContext = runContext,
+                mode = mode,
+                authorized = authorizedPaths(task.effectiveAction.tools),
+                release = { c.mcp.releaseWorkspaceTools(leaseId) },
+            )
         } catch (e: Throwable) {
-            c.mcp.releaseWorkspaceTools(leaseId)
+            runCatching { c.mcp.releaseWorkspaceTools(leaseId) }
             throw e
         }
-        val skills = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            c.skills.forWorkspace(fs).configured(config).freeze()
-        }
-        val runContext = ConfigRunContext(config, skills)
-        val context = ToolContext(
-            workspace = fs,
-            sandboxOff = mode == PermissionMode.FULL_ACCESS,
-            sessionId = task.targetSessionId,
-            configuration = config,
-            skills = skills,
-        )
-        return HeadlessToolHost(
-            registry = registry,
-            context = context,
-            runContext = runContext,
-            mode = mode,
-            authorized = authorizedPaths(task.effectiveAction.tools),
-            release = { c.mcp.releaseWorkspaceTools(leaseId) },
-        )
     }
 
     /** The stricter of the app setting and the automation's mode; unparsable names count as the strictest. */
@@ -139,6 +140,7 @@ object HeadlessTools {
     private val BLOCKED = setOf(
         "execute", "task", "ask_user", "request_storage_access", "offer_code_handoff", "visual_guide",
         com.aether.app.tools.AppPluginsTool.NAME, com.aether.app.tools.AutomationCreateTool.NAME,
+        com.aether.app.tools.AppSettingsChangeTool.NAME,
         com.aether.app.tools.AndroidSdkInstallTool.NAME, "pkg_install",
     )
 }

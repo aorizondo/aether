@@ -38,11 +38,14 @@ class AutomationManager(private val c: AppContainer) {
     /** Stamps legacy automations once (they were approved when created) and re-arms the unified scheduler. */
     internal val migration: Job = scope.launch(start = CoroutineStart.LAZY) {
         try {
+            val stamped = repository.legacyStamped()
             for (task in repository.tasks.value) {
-                if (task.approval == null && task.source?.kind != SourceKind.PLUGIN) {
-                    repository.updateTask(task.id) { it.copy(approval = approvalFor(it, System.currentTimeMillis())) }
+                if (needsLegacyApprovalStamp(task, stamped)) {
+                    repository.updateTask(task.id) { if (it.approval == null) it.copy(approval = approvalFor(it, System.currentTimeMillis())) else it }
                 }
             }
+            // Only once: a later decline() clears the approval on purpose and must not be undone at the next start.
+            if (!stamped) repository.markLegacyStamped()
             scheduler.rescheduleAll()
         } catch (e: CancellationException) {
             throw e
@@ -70,12 +73,9 @@ class AutomationManager(private val c: AppContainer) {
         val action = task.effectiveAction
         require(task.title.isNotBlank() && (task.prompt.isNotBlank() || task.action != null)) { "Give this automation a title and instructions." }
         require(task.hour in 0..23 && task.minute in 0..59)
-        val needsModel = task.githubPush == null && when (action.type) {
-            ActionType.PROMPT -> true
-            ActionType.CODE -> false
-            ActionType.SHELL -> action.prompt != null
-        }
-        require(!needsModel || (!task.providerId.isNullOrBlank() && !task.model.isNullOrBlank())) { "Choose a model for this automation." }
+        // A pending plugin automation has no model yet; approve() fills or requires one before it can become active.
+        val pending = task.effectiveLifecycle == AutomationLifecycle.PENDING_APPROVAL
+        require(pending || !task.needsModel() || (!task.providerId.isNullOrBlank() && !task.model.isNullOrBlank())) { "Choose a model for this automation." }
         task.githubPush?.let {
             require(it.remoteUrl == com.aether.app.github.gitHubRepositoryUrl(it.remoteUrl) && it.branch.isNotBlank() && it.commitMessage.isNotBlank()) {
                 "Choose a GitHub repository, branch and commit message."
@@ -101,8 +101,9 @@ class AutomationManager(private val c: AppContainer) {
                 "Repeat at least every ${AutomationSpec.MIN_EVERY_MINUTES} minutes."
             }
             TriggerType.CRON -> {
-                CronExpression.parse(requireNotNull(trigger.cron) { "Choose a cron schedule." })
-                trigger.tz?.let { ZoneId.of(it) }
+                val cron = CronExpression.parse(requireNotNull(trigger.cron) { "Choose a cron schedule." })
+                val zone = trigger.tz?.let { ZoneId.of(it) } ?: ZoneId.systemDefault()
+                AutomationSpec.cronTooFrequent(cron, zone)?.let { throw IllegalArgumentException(it) }
             }
             TriggerType.EVENT -> require(!trigger.server.isNullOrBlank() && !trigger.event.isNullOrBlank()) {
                 "Choose the MCP server and event to listen to."
@@ -121,14 +122,19 @@ class AutomationManager(private val c: AppContainer) {
             prepared = prepared.copy(lifecycle = AutomationLifecycle.PENDING_APPROVAL)
         }
         prepared = prepared.copy(enabled = prepared.effectiveLifecycle == AutomationLifecycle.ACTIVE)
+        var previous: AutomationTask? = null
         fun merge(old: AutomationTask): AutomationTask {
+            previous = old
             require(old.activeRun == null || run {
                 old.prompt == prepared.prompt && old.projectId == prepared.projectId && old.targetSessionId == prepared.targetSessionId &&
                     old.providerId == prepared.providerId && old.model == prepared.model
             }) { "Cancel the unfinished run before changing its instructions or destination." }
+            // Changed trigger or action is new content: its state, counters and failures start over.
+            val sameContent = old.effectiveTrigger == prepared.effectiveTrigger && old.effectiveAction == prepared.effectiveAction
             return prepared.copy(activeRun = old.activeRun, lastStatus = old.lastStatus, lastMessage = old.lastMessage,
                 lastRunAt = old.lastRunAt, lastSessionId = old.lastSessionId, lastFinishedOccurrence = old.lastFinishedOccurrence,
-                state = old.state, runCount = old.runCount, failures = old.failures, lastOutcome = old.lastOutcome,
+                state = if (sameContent) old.state else null, runCount = if (sameContent) old.runCount else 0,
+                failures = if (sameContent) old.failures else 0, lastOutcome = old.lastOutcome,
                 lastOutput = old.lastOutput, pendingWake = old.pendingWake,
                 // A changed trigger starts a new schedule; an unchanged one keeps its phase.
                 nextRunAt = if (old.effectiveTrigger == prepared.effectiveTrigger) old.nextRunAt else null)
@@ -140,16 +146,32 @@ class AutomationManager(private val c: AppContainer) {
             scheduler.cancelDue(saved.id)
             return
         }
-        if (saved.effectiveLifecycle == AutomationLifecycle.ACTIVE) scheduler.schedule(saved)
+        // An unchanged schedule keeps its pending (possibly overdue, waiting for network) work instead of replacing it.
+        val unchanged = previous?.let { it.nextRunAt != null && it.effectiveTrigger == saved.effectiveTrigger && it.unmeteredOnly == saved.unmeteredOnly } == true
+        if (saved.effectiveLifecycle == AutomationLifecycle.ACTIVE) scheduler.schedule(saved,
+            policy = if (unchanged) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.REPLACE)
         else { scheduler.cancelDue(saved.id); if (saved.nextRunAt != null) repository.updateTask(saved.id) { it.copy(nextRunAt = null) } }
     }
 
     /** Applies [edit], activates the automation and records an approval for exactly what will run. Null when [id] is unknown. */
-    fun approve(id: String, edit: (AutomationTask) -> AutomationTask = { it }): AutomationTask? {
+    fun approve(id: String, expectedFingerprint: String? = null, edit: (AutomationTask) -> AutomationTask = { it }): AutomationTask? {
         val current = repository.task(id) ?: return null
-        val edited = edit(current).copy(id = id)
+        // Refuse content that changed (for example a plugin sync) after the user looked at it.
+        check(expectedFingerprint == null || AutomationFingerprint.of(current) == expectedFingerprint) {
+            "This automation changed after you reviewed it. Review it again before approving."
+        }
+        var edited = edit(current).copy(id = id)
+        if (edited.needsModel() && (edited.providerId.isNullOrBlank() || edited.model.isNullOrBlank())) {
+            val choice = defaultModelChoice() ?: throw IllegalArgumentException("Choose a model for this automation.")
+            edited = edited.copy(providerId = choice.providerId, model = choice.model)
+        }
         save(edited.copy(lifecycle = AutomationLifecycle.ACTIVE, enabled = true, approval = approvalFor(edited, System.currentTimeMillis())))
         return repository.task(id)
+    }
+
+    /** The model the chat composer would use now, or null when no provider is configured. */
+    private fun defaultModelChoice(): com.aether.app.data.ChatModelChoice? = runBlocking(Dispatchers.IO) {
+        com.aether.app.data.ChatModelSelection.from(c.settings.settings.first(), c.providers.providers.first()).active
     }
 
     fun decline(id: String) {
@@ -329,7 +351,7 @@ class AutomationManager(private val c: AppContainer) {
                             c.runManager.startRun(session, task.prompt + active.feedback +
                                 "\n\nWork autonomously toward this task. Run the actual checks and fix failures. " +
                                 "Do not weaken tests to make them pass. Report evidence and any unresolved blockers.",
-                                emptyList(), provider.copy(model = model), key, settings.permissionMode, AgentMode.ACT,
+                                emptyList(), provider.copy(model = model), key, unattendedPermissionMode(settings.permissionMode.name, task), AgentMode.ACT,
                                 settings.maxOutputTokens, settings.maxContextTokens, settings.thinkingLevel, settings.maxIterations,
                                 workspaceOverride = fs, notifyOnFinish = false, onlyIfIdle = true, automationRunId = active.id)
                             saveRun(active.copy(agentStarted = true))

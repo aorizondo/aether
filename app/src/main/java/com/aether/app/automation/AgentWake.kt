@@ -7,7 +7,6 @@ import androidx.work.WorkManager
 import androidx.work.workDataOf
 import com.aether.app.AppContainer
 import com.aether.app.agent.AgentMode
-import com.aether.app.agent.PermissionMode
 import com.aether.app.agent.RunBusyException
 import com.aether.app.llm.ProviderConfig
 import com.aether.app.llm.effectiveApiKey
@@ -16,6 +15,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.buildJsonObject
@@ -196,11 +196,7 @@ internal class AgentWake(
             if (c.runManager.isRunning(destination) || c.runManager.controls.flow(destination).value.resumable) throw RunBusyException()
         }
         val settings = c.settings.settings.first()
-        // Plugin-declared and event-triggered automations default to at most "confirm risky actions".
-        val cap = task.permissionMode
-            ?: if (task.source?.kind == SourceKind.PLUGIN || task.effectiveTrigger.type == TriggerType.EVENT) PermissionMode.CONFIRM_RISKY.name else null
-        val permission = stricterPermissionMode(settings.permissionMode.name, cap)
-            ?.let { name -> runCatching { PermissionMode.valueOf(name) }.getOrNull() } ?: PermissionMode.CONFIRM_ALL
+        val permission = unattendedPermissionMode(settings.permissionMode.name, task)
         val sid = destination ?: blocked { setup.createChat(task) }
         val runId = UUID.randomUUID().toString()
         val started = c.runManager.startRun(sid, text, emptyList(), resolved.provider.copy(model = resolved.model), resolved.key,
@@ -214,7 +210,9 @@ internal class AgentWake(
     private fun watch(sessionId: String, runId: String, key: String) {
         scope.launch {
             try {
-                c.runManager.live(sessionId).first { !it.running }
+                // live.running clears inside the run's finally while the job is still active; finishScheduledRun
+                // returns early until the run manager itself reports the chat idle.
+                while (c.runManager.isRunning(sessionId)) delay(250)
                 c.runManager.finishScheduledRun(sessionId, runId, key)
             } catch (e: CancellationException) {
                 throw e
@@ -229,49 +227,71 @@ internal class AgentWake(
         repository.updateTask(task.id) {
             it.copy(pendingWake = WakeText.mergePending(it.pendingWake, request.prompt, request.eventBlock, now))
         }
-        work.enqueueUniqueWork(AutomationScheduler.wakeName(task.id), ExistingWorkPolicy.KEEP,
+        scheduleWake(task, 0, ExistingWorkPolicy.KEEP)
+    }
+
+    /** One-time work with an explicit delay from [WakeText.backoffMs], so the wait never stretches past an hour. */
+    private fun scheduleWake(task: AutomationTask, attempts: Int, policy: ExistingWorkPolicy) {
+        work.enqueueUniqueWork(AutomationScheduler.wakeName(task.id), policy,
             OneTimeWorkRequestBuilder<AutomationWorker>()
-                .setInitialDelay(WakeText.BACKOFF_START_MS, TimeUnit.MILLISECONDS)
+                .setInitialDelay(WakeText.backoffMs(attempts), TimeUnit.MILLISECONDS)
                 .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, WakeText.BACKOFF_START_MS, TimeUnit.MILLISECONDS)
                 .setConstraints(scheduler.constraints(task))
                 .setInputData(workDataOf(AutomationWorker.KEY_TASK_ID to task.id, AutomationWorker.KEY_KIND to AutomationWorker.KIND_WAKE))
                 .build())
     }
 
-    /** One retry of a queued wake: RETRY while the agent is still busy (WorkManager backs off), DONE otherwise. */
+    /** Clears the queued wake only if it is still the one that was delivered; an event merged meanwhile survives. */
+    private fun clearPending(id: String, delivered: PendingWake, change: (AutomationTask) -> AutomationTask = { it }): AutomationTask? =
+        repository.updateTask(id) { cur ->
+            val next = change(cur)
+            if (cur.pendingWake == delivered) next.copy(pendingWake = null) else next
+        }
+
+    /** One retry of a queued wake: RETRY while the agent is still busy (re-armed with an explicit delay), DONE otherwise. */
     suspend fun retryPending(id: String): AutomationOutcome {
         val task = repository.task(id) ?: return AutomationOutcome.DONE
         val pending = task.pendingWake ?: return AutomationOutcome.DONE
         val now = System.currentTimeMillis()
-        if (task.effectiveLifecycle != AutomationLifecycle.ACTIVE) {
-            repository.updateTask(id) { it.copy(pendingWake = null) }
+        // A finished (DONE) automation still delivers what it queued, such as "remind me at 9"; only paused or unapproved ones drop it.
+        if (task.effectiveLifecycle == AutomationLifecycle.PAUSED || task.effectiveLifecycle == AutomationLifecycle.PENDING_APPROVAL) {
+            clearPending(id, pending)
             return AutomationOutcome.DONE
         }
         if (WakeText.shouldGiveUp(pending, now)) {
             val message = "Gave up waking the agent: it stayed busy for 6 hours."
-            val updated = repository.updateTask(id) { it.copy(pendingWake = null, lastOutcome = FireOutcome.SKIPPED, lastMessage = message) }
+            val updated = clearPending(id, pending) { it.copy(lastOutcome = FireOutcome.SKIPPED, lastMessage = message) }
             recordHistory(repository, updated ?: task, pending.firstAt, now, AutomationStatus.IDLE, message, null)
             return AutomationOutcome.DONE
         }
         val result = deliver(WakeRequest(id, pending.prompt, "wake-${pending.firstAt}"), retry = true)
         when (result.status) {
             WakeStatus.BUSY -> {
-                repository.updateTask(id) { it.copy(pendingWake = it.pendingWake?.copy(attempts = it.pendingWake.attempts + 1)) }
-                return AutomationOutcome.RETRY
+                val updated = repository.updateTask(id) { it.copy(pendingWake = it.pendingWake?.copy(attempts = it.pendingWake.attempts + 1)) }
+                // Replacing from inside this worker ends it; the new work carries the next explicit delay.
+                updated?.pendingWake?.let { scheduleWake(updated, it.attempts, ExistingWorkPolicy.REPLACE) }
+                return AutomationOutcome.DONE
             }
             WakeStatus.STARTED -> {
-                val updated = repository.updateTask(id) { it.copy(pendingWake = null, lastRunAt = now, lastOutcome = FireOutcome.FIRED,
+                val updated = clearPending(id, pending) { it.copy(lastRunAt = now, lastOutcome = FireOutcome.FIRED,
                     lastStatus = AutomationStatus.COMPLETED, lastMessage = "Agent started after waiting for it to be free",
                     lastSessionId = result.sessionId ?: it.lastSessionId) }
                 recordHistory(repository, updated ?: task, now, now, AutomationStatus.COMPLETED, "Agent started after waiting", result.sessionId)
+                rearmIfPending(updated)
             }
             WakeStatus.BLOCKED, WakeStatus.FAILED -> {
                 val blockedStatus = if (result.status == WakeStatus.BLOCKED) AutomationStatus.BLOCKED else AutomationStatus.FAILED
-                val updated = repository.updateTask(id) { it.copy(pendingWake = null, lastOutcome = FireOutcome.FAILED,
+                val updated = clearPending(id, pending) { it.copy(lastOutcome = FireOutcome.FAILED,
                     failures = it.failures + 1, lastStatus = blockedStatus, lastMessage = result.message) }
                 recordHistory(repository, updated ?: task, now, now, blockedStatus, result.message, null)
+                rearmIfPending(updated)
             }
         }
         return AutomationOutcome.DONE
+    }
+
+    /** An event merged while the wake was delivered stays queued, so it needs work of its own. */
+    private fun rearmIfPending(task: AutomationTask?) {
+        if (task?.pendingWake != null) scheduleWake(task, 0, ExistingWorkPolicy.REPLACE)
     }
 }

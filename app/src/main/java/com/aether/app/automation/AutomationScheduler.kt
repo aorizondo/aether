@@ -110,24 +110,27 @@ internal class AutomationScheduler(private val c: AppContainer, private val repo
         .setRequiredNetworkType(if (task.unmeteredOnly) NetworkType.UNMETERED else NetworkType.CONNECTED).build()
 
     /** Arms the next due of an ACTIVE, unexpired, time-triggered automation and stores it in nextRunAt. */
-    fun schedule(task: AutomationTask, now: Long = System.currentTimeMillis()): Long? {
+    fun schedule(task: AutomationTask, now: Long = System.currentTimeMillis(), policy: ExistingWorkPolicy = ExistingWorkPolicy.REPLACE): Long? {
         val id = task.id
         work.cancelUniqueWork(legacyName(id))
-        val due = if (task.effectiveLifecycle == AutomationLifecycle.ACTIVE && !AutomationTiming.isExpired(task.expiresAt, now))
-            AutomationTiming.nextDue(task, now) else null
+        val live = task.effectiveLifecycle == AutomationLifecycle.ACTIVE && !AutomationTiming.isExpired(task.expiresAt, now)
+        val computed = if (live) AutomationTiming.nextDue(task, now) else null
+        // With KEEP, a pending due that already passed (waiting for the network, say) still runs once instead of being skipped.
+        val pending = task.nextRunAt
+        val due = if (policy == ExistingWorkPolicy.KEEP && computed != null && pending != null && pending <= now) pending else computed
         if (due == null) {
             work.cancelUniqueWork(dueName(id))
             if (task.nextRunAt != null) repository.updateTask(id) { it.copy(nextRunAt = null) }
             return null
         }
         if (task.nextRunAt != due) repository.updateTask(id) { it.copy(nextRunAt = due) }
-        arm(task, due, now)
+        arm(task, due, now, policy)
         return due
     }
 
-    private fun arm(task: AutomationTask, due: Long, now: Long) {
+    private fun arm(task: AutomationTask, due: Long, now: Long, policy: ExistingWorkPolicy) {
         val id = task.id
-        work.enqueueUniqueWork(dueName(id), ExistingWorkPolicy.REPLACE,
+        work.enqueueUniqueWork(dueName(id), policy,
             OneTimeWorkRequestBuilder<AutomationWorker>()
                 .setInitialDelay((due - now).coerceAtLeast(0), TimeUnit.MILLISECONDS)
                 .setConstraints(constraints(task))
@@ -154,14 +157,9 @@ internal class AutomationScheduler(private val c: AppContainer, private val repo
         for (task in repository.tasks.value) {
             work.cancelUniqueWork(legacyName(task.id))
             if (task.effectiveLifecycle != AutomationLifecycle.ACTIVE) continue
-            val pending = task.nextRunAt
-            val timed = when (task.effectiveTrigger.type) {
-                TriggerType.AT, TriggerType.EVERY, TriggerType.CRON -> true
-                TriggerType.MANUAL, TriggerType.EVENT -> false
-            }
-            // A due that passed while the app was away still runs once (as LATE) instead of being skipped.
-            if (timed && pending != null && pending <= now && !AutomationTiming.isExpired(task.expiresAt, now)) arm(task, pending, now)
-            else schedule(task, now)
+            // KEEP: work that already exists (maybe running right now) stays; a due that passed while the app was away
+            // still runs once (as LATE) instead of being skipped. Finished or failed work is enqueued again.
+            schedule(task, now, ExistingWorkPolicy.KEEP)
         }
     }
 
