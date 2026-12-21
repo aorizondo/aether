@@ -17,7 +17,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
-import java.time.Instant
 import java.time.ZoneId
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -291,7 +290,7 @@ internal class AutomationRunner(private val c: AppContainer, private val manager
         val code = action.code?.takeIf { it.isNotBlank() } ?: return ActionResult.failed("This automation has no code.")
         val input = buildJsonObject {
             put("state", task.state ?: JsonNull)
-            put("now", Instant.ofEpochMilli(now).toString())
+            put("now", now)
             put("runs", task.runCount)
             put("args", action.args ?: JsonNull)
             if (event != null) put("event", buildJsonObject {
