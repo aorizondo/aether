@@ -59,6 +59,7 @@ data class AutomationTask(
     val permissionMode: String? = null, // a PermissionMode name
     val pendingWake: PendingWake? = null,
     val finishedOccurrences: List<String> = emptyList(), // the last few finished occurrences, newest last
+    val syncPausedReason: String? = null,               // set only by the plugin sync when it pauses the task; cleared by decline and approve
     val startedOccurrence: String? = null,              // a PROMPT occurrence whose wake was already handed to the agent
 )
 

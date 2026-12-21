@@ -49,7 +49,7 @@ class PluginAutomationSync(private val manager: AutomationManager) : PluginAutom
         // A definition that no longer builds must not keep running with its old approval.
         for (stored in planBroken(existing, failedKeys)) {
             try {
-                pauseStored(stored.id, BROKEN_MESSAGE)
+                pauseStored(stored.id, BROKEN_REASON, BROKEN_MESSAGE)
             } catch (e: Exception) {
                 problems[stored.source?.key ?: stored.id] = "Could not pause: ${e.message ?: e.javaClass.simpleName}"
             }
@@ -61,14 +61,14 @@ class PluginAutomationSync(private val manager: AutomationManager) : PluginAutom
                     // Only the title changed, or a sync-paused automation builds again: update in place so a concurrent approval is not overwritten.
                     manager.repository.updateTask(task.id) { cur ->
                         val titled = cur.copy(title = task.title)
-                        if (isSyncPaused(cur)) titled.copy(lifecycle = AutomationLifecycle.PENDING_APPROVAL, enabled = false, approval = null, lastMessage = null)
+                        if (isSyncPaused(cur)) titled.copy(lifecycle = AutomationLifecycle.PENDING_APPROVAL, enabled = false, approval = null, lastMessage = null, syncPausedReason = null)
                         else titled
                     }
                 } else manager.save(task)
             } catch (e: Exception) {
                 problems[task.source?.key ?: task.id] = "Could not save: ${e.message ?: e.javaClass.simpleName}"
                 // The old approved version must not keep running next to a changed definition that cannot be saved.
-                try { if (manager.repository.task(task.id)?.source?.kind == SourceKind.PLUGIN) pauseStored(task.id, BROKEN_MESSAGE) } catch (_: Exception) { }
+                try { if (manager.repository.task(task.id)?.source?.kind == SourceKind.PLUGIN) pauseStored(task.id, BROKEN_REASON, BROKEN_MESSAGE) } catch (_: Exception) { }
             }
         }
         _problems.value = problems
@@ -84,9 +84,10 @@ class PluginAutomationSync(private val manager: AutomationManager) : PluginAutom
         }
     }
 
-    private fun pauseStored(id: String, message: String) {
+    private fun pauseStored(id: String, reason: String, message: String) {
         manager.repository.updateTask(id) {
-            it.copy(lifecycle = AutomationLifecycle.PAUSED, enabled = false, approval = null, pendingWake = null, lastMessage = message)
+            it.copy(lifecycle = AutomationLifecycle.PAUSED, enabled = false, approval = null, pendingWake = null, lastMessage = message,
+                syncPausedReason = reason)
         }
     }
 
@@ -119,7 +120,8 @@ class PluginAutomationSync(private val manager: AutomationManager) : PluginAutom
                 // Projects where a global plugin applies: switched on there and without an install of its own.
                 val eligible = if (global) projectByScope.entries.filter { (scopeKey, p) -> record.enabledIn(scopeKey) && (p.id to record.name) !in ownInstall }.map { it.value } else emptyList()
                 val blocked = if (global) projectByScope.values.map { it.id }.toSet() - eligible.map { it.id }.toSet() else emptySet()
-                if (global && unreadable.isNotEmpty()) active += keysKept(manager.repository.tasks.value, record.name, null)
+                // Only what is bound to a project that cannot be read right now is kept; the rest follows the switches.
+                if (global && unreadable.isNotEmpty()) active += keysKeptForProjects(manager.repository.tasks.value, record.name, unreadable)
                 if (global && eligible.isEmpty()) continue
                 if (!global && !record.enabledIn(record.scope)) continue
                 val project = if (global) null else projectByScope[record.scope]
@@ -166,7 +168,7 @@ class PluginAutomationSync(private val manager: AutomationManager) : PluginAutom
                         val src = stored.source
                         if (src?.kind == SourceKind.PLUGIN && src.plugin == record.name && src.scope == null && stored.projectId in blocked &&
                             (stored.effectiveLifecycle != AutomationLifecycle.PAUSED || stored.approval != null || stored.enabled || stored.pendingWake != null)) {
-                            try { pauseStored(stored.id, SWITCH_MESSAGE) } catch (_: Exception) { }
+                            try { pauseStored(stored.id, INACTIVE_REASON, INACTIVE_MESSAGE) } catch (_: Exception) { }
                         }
                     }
                 }
@@ -183,13 +185,14 @@ class PluginAutomationSync(private val manager: AutomationManager) : PluginAutom
 
     companion object {
         const val GLOBAL = "global"
+        const val BROKEN_REASON = "broken"
+        const val INACTIVE_REASON = "inactive"
         const val BROKEN_MESSAGE = "Paused: the plugin's definition no longer builds or saves."
-        const val SWITCH_MESSAGE = "Paused: the plugin is switched off for this project."
+        const val INACTIVE_MESSAGE = "Not active in this project."
 
         /** Paused by this sync, not by the user: it returns to approval when its definition builds again. */
         internal fun isSyncPaused(task: AutomationTask): Boolean =
-            task.effectiveLifecycle == AutomationLifecycle.PAUSED && task.approval == null &&
-                (task.lastMessage == BROKEN_MESSAGE || task.lastMessage == SWITCH_MESSAGE)
+            task.effectiveLifecycle == AutomationLifecycle.PAUSED && task.approval == null && task.syncPausedReason != null
 
         fun keyOf(scope: String?, plugin: String, id: String) = "plugin:${scope ?: GLOBAL}:$plugin:$id"
 
@@ -206,6 +209,11 @@ class PluginAutomationSync(private val manager: AutomationManager) : PluginAutom
             existing.mapNotNull { it.source }
                 .filter { it.kind == SourceKind.PLUGIN && it.plugin == plugin && it.scope == scope }
                 .mapNotNull { it.key }.toSet()
+
+        /** Keys of the global automations of one plugin that are bound to the given projects. */
+        internal fun keysKeptForProjects(existing: List<AutomationTask>, plugin: String, projectIds: Set<String>): Set<String> =
+            existing.filter { it.projectId in projectIds }.mapNotNull { it.source }
+                .filter { it.kind == SourceKind.PLUGIN && it.plugin == plugin && it.scope == null }.mapNotNull { it.key }.toSet()
 
         /** Stored approved or pending automations whose updated definition no longer builds; they must stop running. */
         internal fun planBroken(existing: List<AutomationTask>, failedKeys: Set<String>): List<AutomationTask> =
@@ -263,7 +271,7 @@ class PluginAutomationSync(private val manager: AutomationManager) : PluginAutom
                 val stored = byKey[wanted.source?.key] ?: return@mapNotNull wanted
                 if (definitionFingerprint(stored) == definitionFingerprint(wanted)) {
                     val resume = isSyncPaused(stored) && stored.projectId !in blockedProjects
-                    if (resume) stored.copy(title = wanted.title, lifecycle = AutomationLifecycle.PENDING_APPROVAL, enabled = false, lastMessage = null)
+                    if (resume) stored.copy(title = wanted.title, lifecycle = AutomationLifecycle.PENDING_APPROVAL, enabled = false, lastMessage = null, syncPausedReason = null)
                     else if (stored.title == wanted.title) null else stored.copy(title = wanted.title)
                 } else {
                     wanted.copy(

@@ -100,7 +100,7 @@ internal fun AutomationApprovalSheet(container: AppContainer, task: AutomationTa
                     }
                 }
                 if (result == null) error = uiContext.getString(R.string.automation_approval_gone) else onDismiss()
-            } catch (e: IllegalStateException) {
+            } catch (e: com.aether.app.automation.AutomationChangedException) {
                 error = uiContext.getString(R.string.automation_approval_changed)
             } catch (e: Exception) {
                 error = e.message ?: uiContext.getString(R.string.ui_something_went_wrong)
@@ -186,7 +186,8 @@ internal fun AutomationApprovalSheet(container: AppContainer, task: AutomationTa
                 if ((needsModel || action.type == ActionType.CODE) && pending) {
                     androidx.compose.foundation.layout.Box {
                         OutlinedButton(onClick = { modelMenu = true }) {
-                            Text(model ?: uiContext.getString(R.string.settings_provider_choose_model_title))
+                            Text(model ?: if (action.type == ActionType.CODE) uiContext.getString(R.string.automation_approval_default_model_runtime)
+                                else uiContext.getString(R.string.settings_provider_choose_model_title))
                         }
                         DropdownMenu(modelMenu, { modelMenu = false }) {
                             providers.filter { it.enabled }.forEach { p ->

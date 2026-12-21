@@ -1174,8 +1174,8 @@ class RunManager(
     }
 
     /** A delayed Telegram button can resolve only the exact run and tool shown on that button. */
-    fun respondToRemoteApproval(sessionId: String, turnId: String, callId: String, allow: Boolean, fingerprint: String? = null): Boolean =
-        resolveApproval(sessionId, turnId, callId, allow, false, fingerprint)
+    fun respondToRemoteApproval(sessionId: String, turnId: String, callId: String, allow: Boolean, fingerprint: String? = null, remember: Boolean = false): Boolean =
+        resolveApproval(sessionId, turnId, callId, allow, remember, fingerprint)
 
     private fun resolveApproval(sessionId: String, turnId: String, callId: String, allow: Boolean, remember: Boolean, fingerprint: String? = null): Boolean {
         val live = stateOf(sessionId)

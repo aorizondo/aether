@@ -107,11 +107,11 @@ class PluginAutomationSyncTest {
 
     @Test fun `an automation paused by a failed rebuild returns to pending when it builds again, a declined one stays paused`() {
         val paused = approved(build(def())).copy(lifecycle = AutomationLifecycle.PAUSED, enabled = false, approval = null,
-            lastMessage = PluginAutomationSync.BROKEN_MESSAGE)
+            lastMessage = PluginAutomationSync.BROKEN_MESSAGE, syncPausedReason = PluginAutomationSync.BROKEN_REASON)
         val plan = PluginAutomationSync.planSync(listOf(paused), listOf(build(def()))).single()
         assertEquals(AutomationLifecycle.PENDING_APPROVAL, plan.lifecycle)
         assertTrue(PluginAutomationSync.planSync(listOf(paused), listOf(build(def())), setOf(paused.projectId)).isEmpty())
-        val declined = paused.copy(lastMessage = null)
+        val declined = paused.copy(syncPausedReason = null)
         assertTrue(PluginAutomationSync.planSync(listOf(declined), listOf(build(def()))).isEmpty())
     }
 
@@ -119,6 +119,18 @@ class PluginAutomationSyncTest {
         val stored = approved(build(def())).copy(lifecycle = AutomationLifecycle.PAUSED, enabled = false, approval = null,
             pendingWake = PendingWake("p", 1))
         assertEquals(listOf(stored), PluginAutomationSync.planBroken(listOf(stored), setOf("plugin:global:lint:a")))
+    }
+
+    @Test fun `only keys bound to unreadable projects are kept`() {
+        val a = approved(build(def("a"))).copy(projectId = "bad")
+        val b = approved(build(def("b"))).copy(projectId = "ok")
+        assertEquals(setOf("plugin:global:lint:a"), PluginAutomationSync.keysKeptForProjects(listOf(a, b), "lint", setOf("bad")))
+    }
+
+    @Test fun `a declined task is not a sync pause even if it keeps the old message`() {
+        val declined = approved(build(def())).copy(lifecycle = AutomationLifecycle.PAUSED, enabled = false, approval = null,
+            lastMessage = PluginAutomationSync.BROKEN_MESSAGE)
+        assertTrue(!PluginAutomationSync.isSyncPaused(declined))
     }
 
     @Test fun `a key is split into plugin and automation id`() {

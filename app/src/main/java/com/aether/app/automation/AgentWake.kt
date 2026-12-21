@@ -14,6 +14,8 @@ import com.aether.app.workspace.WorkspaceFs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -92,10 +94,16 @@ internal object WakeText {
         val base = if (manual && !existing.manual) existing.copy(manual = true) else existing
         if (eventBlock == null) return base
         if (eventBlock in base.blocks || base.prompt.contains(eventBlock)) return base
+        // Blocks already being delivered no longer take room in the queue, in bytes as well as in count.
+        val promptBlocks = countBlocks(base.prompt)
+        val flying = base.inFlight.coerceAtLeast(0)
+        val inFlightBytes = (if (promptBlocks > 0 && flying > 0) utf8Size(base.prompt) else 0) +
+            base.blocks.take((flying - promptBlocks).coerceAtLeast(0)).sumOf { utf8Size(it) + 2 }
         val text = pendingText(base)
+        val queuedBytes = (utf8Size(text) - inFlightBytes).coerceAtLeast(0)
         val extra = "\n\n".length + utf8Size(eventBlock)
-        if (countBlocks(base.prompt) + base.blocks.size - base.inFlight.coerceAtLeast(0) >= PENDING_MAX_BLOCKS || utf8Size(text) + extra > PENDING_MAX_BYTES) {
-            if (base.dropped || utf8Size(text) + 2 + utf8Size(DROPPED_NOTE) > PENDING_MAX_BYTES) return base
+        if (promptBlocks + base.blocks.size - flying >= PENDING_MAX_BLOCKS || queuedBytes + extra > PENDING_MAX_BYTES) {
+            if (base.dropped || queuedBytes + 2 + utf8Size(DROPPED_NOTE) > PENDING_MAX_BYTES) return base
             return base.copy(dropped = true)
         }
         return base.copy(blocks = base.blocks + eventBlock)
@@ -225,13 +233,16 @@ internal class AgentWake(
         val permission = unattendedPermissionMode(settings.permissionMode.name, task)
         val sid = destination ?: blocked { setup.createChat(task) }
         val runId = UUID.randomUUID().toString()
-        // Marked just before the run starts, so a cancellation during the trust and model checks loses nothing (at most once).
-        if (occurrence != null && task.effectiveAction.type == ActionType.PROMPT) repository.updateTask(task.id) { it.copy(startedOccurrence = occurrence) }
-        val started = c.runManager.startRun(sid, text, emptyList(), resolved.provider.copy(model = resolved.model), resolved.key,
-            permission, AgentMode.ACT, settings.maxOutputTokens, settings.maxContextTokens, settings.thinkingLevel,
-            settings.maxIterations, workspaceOverride = fs, notifyOnFinish = true, onlyIfIdle = true, automationRunId = runId)
-        watch(started, runId, resolved.key)
-        return WakeResult(WakeStatus.STARTED, started, "Agent started")
+        // Not cancellable from here: a run that was launched must be marked, watched and reported, or a retry would start it twice.
+        return withContext(NonCancellable) {
+            // Marked just before the run starts, so a cancellation during the trust and model checks loses nothing (at most once).
+            if (occurrence != null && task.effectiveAction.type == ActionType.PROMPT) repository.updateTask(task.id) { it.copy(startedOccurrence = occurrence) }
+            val started = c.runManager.startRun(sid, text, emptyList(), resolved.provider.copy(model = resolved.model), resolved.key,
+                permission, AgentMode.ACT, settings.maxOutputTokens, settings.maxContextTokens, settings.thinkingLevel,
+                settings.maxIterations, workspaceOverride = fs, notifyOnFinish = true, onlyIfIdle = true, automationRunId = runId)
+            watch(started, runId, resolved.key)
+            WakeResult(WakeStatus.STARTED, started, "Agent started")
+        }
     }
 
     /** Releases the chat from this automation run when it ends, so messages queued meanwhile can advance. */
@@ -304,28 +315,31 @@ internal class AgentWake(
         // From here on the queued blocks are being delivered: events arriving meanwhile count toward a fresh limit.
         val flying = pending.copy(inFlight = WakeText.countBlocks(pending.prompt) + pending.blocks.size)
         repository.updateTask(id) { it.copy(pendingWake = it.pendingWake?.copy(inFlight = flying.inFlight)) }
-        val result = deliver(WakeRequest(id, WakeText.pendingText(flying), "wake-${pending.firstAt}"), retry = true)
-        when (result.status) {
-            WakeStatus.BUSY -> {
-                val updated = repository.updateTask(id) { it.copy(pendingWake = it.pendingWake?.copy(attempts = it.pendingWake.attempts + 1, inFlight = 0)) }
-                // Replacing from inside this worker ends it; the new work carries the next explicit delay.
-                updated?.pendingWake?.let { scheduleWake(updated, it.attempts, ExistingWorkPolicy.REPLACE) }
-                return AutomationOutcome.DONE
+        // The delivery and its bookkeeping finish together even if this worker is cancelled, so the wake is never sent twice.
+        withContext(NonCancellable) {
+            val result = deliver(WakeRequest(id, WakeText.pendingText(flying), "wake-${pending.firstAt}"), retry = true)
+            when (result.status) {
+                WakeStatus.BUSY -> {
+                    val updated = repository.updateTask(id) { it.copy(pendingWake = it.pendingWake?.copy(attempts = it.pendingWake.attempts + 1, inFlight = 0)) }
+                    // Replacing from inside this worker ends it; the new work carries the next explicit delay.
+                    updated?.pendingWake?.let { scheduleWake(updated, it.attempts, ExistingWorkPolicy.REPLACE) }
+                }
+                WakeStatus.STARTED -> {
+                    val updated = clearPending(id, flying) { it.copy(lastRunAt = now, lastOutcome = FireOutcome.FIRED,
+                        lastStatus = AutomationStatus.COMPLETED, lastMessage = "Agent started after waiting for it to be free",
+                        lastSessionId = result.sessionId ?: it.lastSessionId) }
+                    recordHistory(repository, updated ?: task, now, now, AutomationStatus.COMPLETED, "Agent started after waiting", result.sessionId)
+                    rearmIfPending(updated)
+                }
+                WakeStatus.BLOCKED, WakeStatus.FAILED -> {
+                    val blockedStatus = if (result.status == WakeStatus.BLOCKED) AutomationStatus.BLOCKED else AutomationStatus.FAILED
+                    val updated = clearPending(id, flying) { it.copy(lastOutcome = FireOutcome.FAILED,
+                        failures = it.failures + 1, lastStatus = blockedStatus, lastMessage = result.message) }
+                    recordHistory(repository, updated ?: task, now, now, blockedStatus, result.message, null)
+                    rearmIfPending(updated)
+                }
             }
-            WakeStatus.STARTED -> {
-                val updated = clearPending(id, flying) { it.copy(lastRunAt = now, lastOutcome = FireOutcome.FIRED,
-                    lastStatus = AutomationStatus.COMPLETED, lastMessage = "Agent started after waiting for it to be free",
-                    lastSessionId = result.sessionId ?: it.lastSessionId) }
-                recordHistory(repository, updated ?: task, now, now, AutomationStatus.COMPLETED, "Agent started after waiting", result.sessionId)
-                rearmIfPending(updated)
-            }
-            WakeStatus.BLOCKED, WakeStatus.FAILED -> {
-                val blockedStatus = if (result.status == WakeStatus.BLOCKED) AutomationStatus.BLOCKED else AutomationStatus.FAILED
-                val updated = clearPending(id, flying) { it.copy(lastOutcome = FireOutcome.FAILED,
-                    failures = it.failures + 1, lastStatus = blockedStatus, lastMessage = result.message) }
-                recordHistory(repository, updated ?: task, now, now, blockedStatus, result.message, null)
-                rearmIfPending(updated)
-            }
+            Unit
         }
         return AutomationOutcome.DONE
     }

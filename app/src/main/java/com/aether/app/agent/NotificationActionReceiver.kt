@@ -27,9 +27,14 @@ class NotificationActionReceiver : BroadcastReceiver() {
 
         when (intent.action) {
             ACTION_APPROVE, ACTION_APPROVE_ALWAYS -> {
-                // A stale button must not approve a request whose full content is only visible in the app.
-                val pending = runManager.live(sessionId).value.pendingApproval
-                if (pending == null || !needsAppReview(pending)) runManager.approve(sessionId, rememberForSession = intent.action == ACTION_APPROVE_ALWAYS)
+                // Resolve exactly the request that was checked: a newer request with another call id is not touched.
+                val state = runManager.live(sessionId).value
+                val pending = state.pendingApproval
+                val turnId = state.turnId
+                if (pending != null && turnId != null && !needsAppReview(pending)) {
+                    runManager.respondToRemoteApproval(sessionId, turnId, pending.call.id, true,
+                        remember = intent.action == ACTION_APPROVE_ALWAYS)
+                }
             }
             ACTION_DENY -> runManager.deny(sessionId)
             ACTION_ENV_INSTALL -> runManager.approveEnvironmentInstall(sessionId)

@@ -158,18 +158,15 @@ class AutomationManager(private val c: AppContainer) {
     fun approve(id: String, expectedFingerprint: String? = null, edit: (AutomationTask) -> AutomationTask = { it }): AutomationTask? {
         val current = repository.task(id) ?: return null
         // Refuse content that changed (for example a plugin sync) after the user looked at it.
-        check(expectedFingerprint == null || AutomationFingerprint.of(current) == expectedFingerprint) {
-            "This automation changed after you reviewed it. Review it again before approving."
+        if (expectedFingerprint != null && AutomationFingerprint.of(current) != expectedFingerprint) {
+            throw AutomationChangedException("This automation changed after you reviewed it. Review it again before approving.")
         }
         var edited = edit(current).copy(id = id)
         if (edited.needsModel() && (edited.providerId.isNullOrBlank() || edited.model.isNullOrBlank())) {
             val choice = defaultModelChoice() ?: throw IllegalArgumentException("Choose a model for this automation.")
             edited = edited.copy(providerId = choice.providerId, model = choice.model)
-        } else if (edited.effectiveAction.type == ActionType.CODE && (edited.providerId.isNullOrBlank() || edited.model.isNullOrBlank())) {
-            // Best effort: a code automation may send a prompt, which then needs a model; none configured is not an error.
-            runCatching { defaultModelChoice() }.getOrNull()?.let { edited = edited.copy(providerId = it.providerId, model = it.model) }
         }
-        save(edited.copy(lifecycle = AutomationLifecycle.ACTIVE, enabled = true, approval = approvalFor(edited, System.currentTimeMillis())))
+        save(edited.copy(syncPausedReason = null, lifecycle = AutomationLifecycle.ACTIVE, enabled = true, approval = approvalFor(edited, System.currentTimeMillis())))
         return repository.task(id)
     }
 
@@ -181,7 +178,7 @@ class AutomationManager(private val c: AppContainer) {
     fun decline(id: String) {
         scheduler.cancel(id)
         repository.updateTask(id) { it.copy(lifecycle = AutomationLifecycle.PAUSED, enabled = false, approval = null,
-            nextRunAt = null, pendingWake = null) }
+            nextRunAt = null, pendingWake = null, syncPausedReason = null) }
     }
 
     fun runNow(id: String) {
@@ -462,3 +459,6 @@ class AutomationManager(private val c: AppContainer) {
         }
     }
 }
+
+/** The stored automation no longer matches what the user reviewed. */
+class AutomationChangedException(message: String) : IllegalStateException(message)

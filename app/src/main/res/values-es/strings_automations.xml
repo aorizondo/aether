@@ -52,4 +52,5 @@
     <string name="automation_approval_no_args">Sin argumentos</string>
     <string name="automation_section_plugin_problems">Problemas en automatizaciones de plugins</string>
     <string name="automation_review_in_app">Revísalo en la app</string>
+    <string name="automation_approval_default_model_runtime">Modelo predeterminado al ejecutar</string>
 </resources>
