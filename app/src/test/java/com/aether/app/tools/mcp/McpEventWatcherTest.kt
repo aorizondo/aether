@@ -206,6 +206,15 @@ class McpEventWatcherTest {
     }
 
     @Test
+    fun `an oversized event ends the watch instead of replaying it forever`() = runBlocking {
+        assertEquals(ErrorAction.END, EventWatchRules.classify(McpMessageTooLargeException("big")))
+        val opener = ScriptedOpener(listOf({ _ -> throw McpMessageTooLargeException("big") }))
+        val updates = McpEventWatcher(spec, opener, { 0.0 }, { }).follow(EventPosition()).toList()
+        assertEquals(1, opener.opens)
+        assertEquals("event larger than 4 MiB", (updates.single() as EventUpdate.Ended).reason)
+    }
+
+    @Test
     fun `a buffer overflow reopens from the last delivered cursor and loses nothing`() = runBlocking {
         val total = 150
         val seenParams = mutableListOf<JsonObject>()

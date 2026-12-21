@@ -59,6 +59,12 @@ class McpEraProbeTest {
     }
 
     @Test
+    fun `a stdio exit before any output counts like a timeout`() {
+        val verdict = McpEraProbe.classifyFailure(McpProcessStartupException("exit 127"), false)
+        assertTrue(verdict is EraVerdict.Unknown && verdict.timedOut)
+    }
+
+    @Test
     fun `a 401 is unknown and carries the auth exception`() {
         val auth = McpAuthRequiredException("https://x.test/meta", "auth")
         val verdict = McpEraProbe.classifyFailure(auth, remote = true) as EraVerdict.Unknown

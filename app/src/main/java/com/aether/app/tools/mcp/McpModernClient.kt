@@ -55,6 +55,9 @@ class McpTimeoutException(message: String) : IOException(message)
 /** The stdio server process ended (EOF on its output) while a request was waiting. */
 class McpProcessExitedException(message: String) : IOException(message)
 
+/** The stdio process ended before it wrote any valid JSON-RPC line: a startup failure, not evidence of a protocol era. */
+class McpProcessStartupException(message: String) : IOException(message)
+
 /** A stdio line or SSE event exceeded [MAX_MESSAGE_BYTES]. */
 class McpMessageTooLargeException(message: String) : IOException(message)
 
@@ -137,7 +140,7 @@ internal object ModernProtocol {
         ((data as? JsonObject)?.get("supported") as? JsonArray).orEmpty()
             .mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
 
-    /** Versions whose wire format this client implements. */
+    /** Versions whose wire format this client implements. With one entry the -32022 retry never fires; it is kept for the next version. */
     val IMPLEMENTED_VERSIONS = setOf(VERSION)
 
     /** A listed version other than [current] that this client implements. */
@@ -402,6 +405,7 @@ internal class StdioModernClient(
     @Volatile private var process: Process? = null
     @Volatile private var writer: BufferedWriter? = null
     @Volatile private var dead = false
+    @Volatile private var sawOutput = false
 
     override val isAlive: Boolean get() = !dead && process?.isAlive == true
 
@@ -421,7 +425,8 @@ internal class StdioModernClient(
                         }
                     }
                 } catch (e: McpMessageTooLargeException) {
-                    failure = IOException("MCP server '$serverName' sent a message over $MAX_MESSAGE_BYTES bytes", e)
+                    // Kept as is so the watcher can tell it apart and end instead of replaying the same event.
+                    failure = e
                     runCatching { proc.destroy() }
                 } catch (_: Exception) {
                     // Destroyed or IO error: treated as the end of the stream.
@@ -434,12 +439,19 @@ internal class StdioModernClient(
     /** Fails every waiting request with [error], by default as a process exit. */
     private fun markDead(error: IOException? = null) {
         dead = true
-        val closedError = error ?: McpProcessExitedException("MCP server '$serverName' closed the connection")
+        val closedError = error ?: exitError()
         pending.values.forEach { it.completeExceptionally(closedError) }
+    }
+
+    /** An exit after valid JSON-RPC output is a real exit; before any output it is a failed startup. */
+    private fun exitError(): IOException {
+        val message = "MCP server '$serverName' closed the connection"
+        return if (sawOutput) McpProcessExitedException(message) else McpProcessStartupException(message)
     }
 
     private fun handle(line: String) {
         val obj = parseObject(line) ?: return
+        if (obj.containsKey("jsonrpc")) sawOutput = true
         val method = (obj["method"] as? JsonPrimitive)?.contentOrNull
         val rawId = obj["id"]?.takeIf { it !is JsonNull }
         if (method != null) {
@@ -492,14 +504,14 @@ internal class StdioModernClient(
         version: String,
         onNotification: ((String, JsonObject?) -> Unit)?,
     ): JsonObject {
-        if (dead) throw McpProcessExitedException("MCP server '$serverName' closed the connection")
+        if (dead) throw exitError()
         val id = nextId.getAndIncrement()
         val key = id.toString()
         val deferred = CompletableDeferred<JsonObject>()
         pending[key] = deferred
         if (onNotification != null) streams[key] = onNotification
         try {
-            if (dead) throw McpProcessExitedException("MCP server '$serverName' closed the connection")
+            if (dead) throw exitError()
             writeLine(ModernProtocol.requestLine(id, method, params))
             return deferred.await()
         } catch (e: CancellationException) {

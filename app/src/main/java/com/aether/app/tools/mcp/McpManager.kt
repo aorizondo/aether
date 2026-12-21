@@ -705,6 +705,27 @@ class McpManager(
         }
     }
 
+    /** Refreshes the stored token now, even if it looks valid (a 401 says otherwise). False when no refresh was possible. */
+    private suspend fun forceRefreshToken(name: String): Boolean {
+        val refreshToken = loadOAuthState(name)?.refreshToken ?: return false
+        val mutex = synchronized(oauthMutexes) { oauthMutexes.getOrPut(name) { Mutex() } }
+        return mutex.withLock {
+            val current = loadOAuthState(name) ?: return@withLock false
+            val refreshed = runCatching {
+                McpOAuth.refreshTokens(httpClient, current.context, current.refreshToken ?: refreshToken)
+            }.getOrNull() ?: return@withLock false
+            saveOAuthState(
+                name,
+                current.copy(
+                    accessToken = refreshed.accessToken,
+                    refreshToken = refreshed.refreshToken ?: current.refreshToken,
+                    expiresAtMs = refreshed.expiresAtMs,
+                ),
+            )
+            true
+        }
+    }
+
     private fun loadOAuthState(name: String): McpOAuthState? = runCatching {
         keys.mcpOAuthState(name)?.let { json.decodeFromString<McpOAuthState>(it) }
     }.getOrNull()
@@ -767,12 +788,24 @@ class McpManager(
     }
 
     /** Records a 401 from a listener connection the way tool calls do, then rethrows it. */
-    private suspend fun <T> recordingAuth(name: String, block: suspend () -> T): T = try {
-        block()
-    } catch (e: McpAuthRequiredException) {
-        recordAuth(name, e)
+    private suspend fun <T> recordingAuth(name: String, block: suspend () -> T): T {
+        var failure: McpAuthRequiredException
+        try {
+            return block()
+        } catch (e: McpAuthRequiredException) {
+            failure = e
+        }
+        // The token may be revoked or expired without looking so locally: refresh once and retry once.
+        if (forceRefreshToken(name)) {
+            try {
+                return block()
+            } catch (e: McpAuthRequiredException) {
+                failure = e
+            }
+        }
+        recordAuth(name, failure)
         setEventSupport(name, McpEventSupport("error", "Authorization required."))
-        throw e
+        throw failure
     }
 
     /**

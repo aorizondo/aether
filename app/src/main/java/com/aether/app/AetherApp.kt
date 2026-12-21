@@ -486,7 +486,8 @@ class AppContainer(val appContext: Context) {
         listenerServiceEnabled = settings.settings.map { it.eventListenerServiceEnabled }.distinctUntilChanged(),
         service = com.aether.app.automation.EventListenerService.control(appContext),
         serverStates = combine(mcp.servers, mcp.statuses) { servers, statuses ->
-            servers.associate { it.name to (com.aether.app.tools.mcp.McpEraProbe.configHash(it) + "|" + statuses[it.name]?.state) }
+            // Config hash and auth state only: tool-call connects and failures must not restart ended watches.
+            servers.associate { it.name to (com.aether.app.tools.mcp.McpEraProbe.configHash(it) + "|" + (statuses[it.name]?.needsAuth == true)) }
         },
     )
     val reminders = com.aether.app.reminders.ReminderManager(appContext)

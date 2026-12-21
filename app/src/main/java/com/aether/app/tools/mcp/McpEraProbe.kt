@@ -124,7 +124,7 @@ class McpEraProbe(
 
         /**
          * A failed `server/discover`. stdio: a recognised modern error is modern; any other JSON-RPC
-         * error, or the process exiting, is legacy; a timeout or I/O error is no evidence (a slow
+         * error, or the process exiting after it wrote JSON-RPC output, is legacy; a timeout or I/O error is no evidence (a slow
          * npx or proot start must not look legacy). HTTP: only 400/404/405 without a modern JSON-RPC
          * error, or a 2xx with a non-modern JSON-RPC error, is legacy; 401/403/5xx/network are not evidence.
          */
@@ -133,7 +133,9 @@ class McpEraProbe(
             if (!remote) {
                 return when (error) {
                     is McpRpcException, is McpProcessExitedException -> EraVerdict.Legacy
-                    is McpTimeoutException -> EraVerdict.Unknown(error.message ?: "Timed out", timedOut = true)
+                    // Both count toward the three-strike rule: a slow or failing startup is not a legacy server.
+                    is McpTimeoutException, is McpProcessStartupException ->
+                        EraVerdict.Unknown(error.message ?: "Timed out", timedOut = true)
                     else -> EraVerdict.Unknown(error.message ?: error.javaClass.simpleName)
                 }
             }

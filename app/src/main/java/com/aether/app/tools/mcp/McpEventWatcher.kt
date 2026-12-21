@@ -37,6 +37,7 @@ internal object EventWatchRules {
     const val UNGRANTED_SILENCE_MS = 90_000L
     const val BACKOFF_BASE_MS = 1_000L
     const val BACKOFF_MAX_MS = 30_000L
+    const val EVENT_TOO_LARGE = "event larger than 4 MiB"
 
     /** Upper bound of the delay before reconnect number [attempt] (0-based): 1 s doubling to 30 s. */
     fun backoffCapMs(attempt: Int): Long =
@@ -59,7 +60,8 @@ internal object EventWatchRules {
     }
 
     fun classify(error: Throwable?): ErrorAction = when (error) {
-        is EventsUnavailableException, is McpAuthRequiredException -> ErrorAction.END
+        // A failure that would replay the same event (too large to read) or cannot be fixed by retrying ends the watch.
+        is EventsUnavailableException, is McpAuthRequiredException, is McpMessageTooLargeException -> ErrorAction.END
         is McpRpcException -> classify(error.code)
         is EventStreamTerminatedException -> classify(error.code)
         else -> ErrorAction.BACKOFF
@@ -234,7 +236,9 @@ internal class McpEventWatcher(
             }
             when (EventWatchRules.classify(failure)) {
                 ErrorAction.END -> {
-                    send(EventUpdate.Ended(failure?.message ?: "The event stream ended."))
+                    val reason = if (failure is McpMessageTooLargeException) EventWatchRules.EVENT_TOO_LARGE
+                    else failure?.message ?: "The event stream ended."
+                    send(EventUpdate.Ended(reason))
                     return@channelFlow
                 }
                 ErrorAction.RELIST -> {

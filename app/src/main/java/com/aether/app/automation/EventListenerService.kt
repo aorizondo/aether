@@ -41,10 +41,7 @@ internal class EventListenerService : Service() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, getString(R.string.event_listener_channel), NotificationManager.IMPORTANCE_LOW),
         )
-        val count = watchCount?.value ?: 0
-        val notification = notification(count)
-        if (Build.VERSION.SDK_INT >= 34) startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        else startForeground(ID, notification)
+        enterForeground()
         val flow = watchCount
         val wanted = serviceWanted
         if (flow == null || wanted == null) {
@@ -59,8 +56,15 @@ internal class EventListenerService : Service() {
         scope.launch { wanted.collect { if (it == false) stopSelfNow() } }
     }
 
+    /** Every startForegroundService call must be answered by startForeground, also one that reaches a running service. */
+    private fun enterForeground() {
+        val notification = notification(watchCount?.value ?: 0)
+        if (Build.VERSION.SDK_INT >= 34) startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        else startForeground(ID, notification)
+    }
+
+    // stopSelf alone: the destroy removes the notification, and no stopForeground can race a new start.
     private fun stopSelfNow() {
-        stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
 
@@ -70,6 +74,7 @@ internal class EventListenerService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        enterForeground()
         return START_STICKY
     }
 
