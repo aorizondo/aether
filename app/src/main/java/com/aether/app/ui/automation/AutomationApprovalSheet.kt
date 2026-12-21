@@ -133,6 +133,18 @@ internal fun AutomationApprovalSheet(container: AppContainer, task: AutomationTa
             Field(uiContext.getString(R.string.automation_approval_trigger)) {
                 Text(AutomationSpec.describe(trigger, ZoneId.systemDefault()), style = MaterialTheme.typography.bodyMedium)
                 if (trigger.type == TriggerType.EVENT) trigger.args?.let { Text(it.toString(), style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace) }
+                if (trigger.type == TriggerType.EVENT && trigger.server == com.aether.app.events.AppEvents.SERVER) {
+                    Text(uiContext.getString(R.string.automation_approval_app_event), style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (trigger.event.orEmpty().startsWith("device.")) {
+                        Text(uiContext.getString(R.string.automation_approval_app_device), style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (trigger.event == com.aether.app.events.AppEvents.AUTOMATION_FINISHED && action.type == ActionType.PROMPT) {
+                        Text(uiContext.getString(R.string.automation_approval_app_finished_prompt), style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
             }
             Field(uiContext.getString(R.string.automation_approval_action)) {
                 when (action.type) {

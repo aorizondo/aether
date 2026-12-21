@@ -229,6 +229,10 @@ class PluginAutomationSync(private val manager: AutomationManager) : PluginAutom
         ): AutomationTask {
             val trigger = AutomationSpec.parseTrigger(def.trigger, now, ZoneId.systemDefault())
             require(trigger.type != TriggerType.AT) { "Plugin automations cannot use an at trigger." }
+            require(
+                trigger.type != TriggerType.EVENT || !trigger.server.equals(com.aether.app.events.AppEvents.SERVER, ignoreCase = true) ||
+                    trigger.event.orEmpty().startsWith("device."),
+            ) { "Plugin automations may only use the device.* events of the aether server." }
             val action = when (def.action.type) {
                 ActionType.PROMPT -> AutomationAction(ActionType.PROMPT, prompt = def.action.prompt)
                 ActionType.SHELL -> AutomationAction(ActionType.SHELL, command = def.action.command, prompt = def.action.prompt)

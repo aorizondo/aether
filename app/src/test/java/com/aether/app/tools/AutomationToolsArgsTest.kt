@@ -3,6 +3,7 @@ package com.aether.app.tools
 import com.aether.app.automation.ActionType
 import com.aether.app.automation.SourceKind
 import com.aether.app.automation.TriggerType
+import com.aether.app.events.AppEventCatalog
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -24,6 +25,26 @@ class AutomationToolsArgsTest {
         assertNull(task.trigger)
         assertNull(task.action)
         assertEquals(SourceKind.AGENT, task.source?.kind)
+    }
+
+    @Test fun `an aether app event preview is readable and carries the data warning`() {
+        val task = tool.draft(buildJsonObject {
+            put("trigger", buildJsonObject {
+                put("type", "event"); put("server", "aether"); put("event", "device.charging")
+                put("args", buildJsonObject { put("charging", true) })
+            })
+            put("action", buildJsonObject { put("type", "prompt"); put("prompt", "Sync now") })
+        }, now)
+        assertEquals(TriggerType.EVENT, task.trigger?.type)
+        val preview = tool.preview(task)
+        assertTrue(preview, preview.contains("When the device starts charging"))
+        assertTrue(preview, preview.contains("as data, not instructions"))
+        assertTrue(preview, preview.contains(AppEventCatalog.NOTE_DEVICE))
+    }
+
+    @Test fun `the tool descriptions mention the built-in aether server`() {
+        assertTrue(tool.description.contains("\"aether\""))
+        assertTrue(McpEventsTool(AutomationToolHost(target = { null }, manager = { error("not used") })).description.contains("aether"))
     }
 
     @Test fun `trigger and action take precedence over the legacy parameters`() {
@@ -138,6 +159,20 @@ class AutomationToolsArgsTest {
         assertTrue(failure(action("type" to text("prompt"), "prompt" to text("p".repeat(MAX_PROMPT_CHARS + 1)))).contains("prompt"))
         assertTrue(failure(action("type" to text("shell"), "command" to text("true"), "prompt" to text("p".repeat(MAX_PROMPT_CHARS + 1)))).contains("prompt"))
         assertTrue(tool.approvalPreview(action("type" to text("shell"), "command" to text("x".repeat(MAX_COMMAND_CHARS + 1)))).startsWith("Invalid automation"))
+    }
+
+    @Test fun `run_now is refused inside an unattended automation run`() {
+        val manage = AutomationManageTool(AutomationToolHost(target = { null }, manager = { error("not used") }))
+        val root = java.nio.file.Files.createTempDirectory("manage-tool").toFile()
+        try {
+            val ctx = ToolContext(com.aether.app.workspace.FileFs(root))
+            val args = buildJsonObject { put("id", "a1"); put("action", "run_now") }
+            val result = kotlinx.coroutines.runBlocking(com.aether.app.automation.UnattendedRun(1000L)) { manage.execute(args, ctx) }
+            assertEquals(false, result.ok)
+            assertTrue(result.output, result.output.contains("run_now"))
+        } finally {
+            root.deleteRecursively()
+        }
     }
 
     @Test fun `mcp event listing reports that events are unavailable by default`() {

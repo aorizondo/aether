@@ -345,6 +345,8 @@ class AppContainer(val appContext: Context) {
         },
     )
     val browser = com.aether.app.browser.BrowserController(appContext, images)
+    /** In-process app event bus (repowiki/81-app-events.md); created before the run manager that emits into it. */
+    val appEvents = com.aether.app.events.AppEventBus()
     val registry = ToolRegistry.default(
         fetchClient, todoStore, backgroundProcesses, linuxEnv, shizuku, shellRouter, skills, codeGraph,
         imageStore = images,
@@ -378,7 +380,9 @@ class AppContainer(val appContext: Context) {
         ) {
             // `mcp` is declared below; resolved on each call, after construction.
             override suspend fun mcpEventTypes(server: String): List<com.aether.app.tools.mcp.McpEventType> =
-                mcp.listEvents(server)
+                eventSource.listEvents(server)
+
+            override fun mcpServerConfigured(server: String): Boolean = mcp.servers.value.any { it.name == server }
         },
     )
     val mcp = com.aether.app.tools.mcp.McpManager(appContext, linuxEnv, keys, codeGraph, configuration)
@@ -471,23 +475,41 @@ class AppContainer(val appContext: Context) {
         repoMap = repoMap,
         chatModels = chatModels,
         canRun = runtimePolicy::canRun,
-    )
+    ).also { it.appEvents = appEvents }
     val githubRepositories = com.aether.app.github.GitHubWorkspaces(this)
     val automation = com.aether.app.automation.AutomationManager(this).also {
         it.codeRunner = com.aether.app.codemode.CodeModeRuntime(appContext)
+        it.appEvents = appEvents
     }
+    /** Device observers start only while a `device.*` watch follows; the network state is the automation observer's. */
+    val deviceEvents = com.aether.app.events.DeviceEventMonitor(
+        appContext, appEvents,
+        automation.network.state.map { com.aether.app.events.NetworkState(it.connected, it.unmetered) },
+        com.aether.app.events.DeviceState.of(appContext),
+        onEnded = { condition ->
+            // The worker skips its re-check while this monitor runs; the constraint is armed again once the condition ends.
+            if (condition in com.aether.app.events.DeviceConditionPlan.wanted(automation.repository.tasks.value))
+                com.aether.app.events.DeviceConditionScheduler.rearm(appContext, condition)
+        },
+    )
+    /** Routes the reserved server `aether` to the built-in app events and every other name to MCP. */
+    val eventSource = com.aether.app.events.CompositeEventSource(
+        com.aether.app.events.AppEventSource(appEvents, deviceEvents), mcp,
+    )
     val pluginAutomations = com.aether.app.automation.PluginAutomationSync(automation)
     private val automationScope = kotlinx.coroutines.CoroutineScope(SupervisorJob() + Dispatchers.IO)
     val eventWatches = com.aether.app.automation.EventWatchController(
         tasks = automation.repository.tasks,
-        source = mcp,
+        source = eventSource,
         sink = automation.eventSink,
         store = com.aether.app.tools.mcp.EventWatchStore(appContext),
         listenerServiceEnabled = settings.settings.map { it.eventListenerServiceEnabled }.distinctUntilChanged(),
         service = com.aether.app.automation.EventListenerService.control(appContext),
         serverStates = combine(mcp.servers, mcp.statuses) { servers, statuses ->
             // Config hash and auth state only: tool-call connects and failures must not restart ended watches.
-            servers.associate { it.name to (com.aether.app.tools.mcp.McpEraProbe.configHash(it) + "|" + (statuses[it.name]?.needsAuth == true)) }
+            // The reserved server name `aether` is served in-process and never restarts from MCP changes.
+            servers.filter { it.name != com.aether.app.events.AppEvents.SERVER }
+                .associate { it.name to (com.aether.app.tools.mcp.McpEraProbe.configHash(it) + "|" + (statuses[it.name]?.needsAuth == true)) }
         },
     )
     val reminders = com.aether.app.reminders.ReminderManager(appContext)
@@ -514,6 +536,22 @@ class AppContainer(val appContext: Context) {
             automationScope.launch { settings.setEventListenerServiceEnabled(false) }
         }
         eventWatches.start()
+        // WorkManager fallback for "started charging" and "unmetered network" while the process is dead; nothing is
+        // armed while no automation needs it (repowiki/81-app-events.md §1.3-1.4).
+        automationScope.launch {
+            automation.repository.tasks
+                .map { com.aether.app.events.DeviceConditionPlan.wanted(it) }
+                .distinctUntilChanged()
+                .collect { wanted ->
+                    try {
+                        com.aether.app.events.DeviceConditionScheduler.apply(appContext, wanted)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        android.util.Log.w("DeviceCondition", "Could not arm the device condition work", e)
+                    }
+                }
+        }
         automationScope.launch {
             configurationRevision.collect {
                 try {

@@ -76,6 +76,8 @@ class RunManager(
     val controls = TaskControlStore(java.io.File(context.filesDir, "task-controls"))
     val remoteCompletions = RunCompletionStore(java.io.File(context.filesDir, "telegram/run-completions"))
     private val followUps = RunFollowUps(controls)
+    /** Publishes run.finished / run.failed (repowiki/81-app-events.md); set by AppContainer. */
+    var appEvents: com.aether.app.events.AppEventEmitter = com.aether.app.events.AppEventEmitter.None
 
     /** Live, per-session run state the UI mirrors. */
     data class LiveRunState(
@@ -566,6 +568,9 @@ class RunManager(
             initialPrompt = if (resume || subagentContinuation) it.initialPrompt else text,
             initialPromptId = if (resume || subagentContinuation) it.initialPromptId else queuedPromptId ?: "$turnId-user",
             automationRunId = if (resume) it.automationRunId else automationRunId,
+            automationTurnId = (if (resume) it.automationRunId else automationRunId)?.let { turnId } ?: it.automationTurnId,
+            automationPermissionMode = if ((if (resume) it.automationRunId else automationRunId) != null)
+                AutomationCeiling.apply(permissionMode, it.automationPermissionMode.takeIf { _ -> resume }).name else it.automationPermissionMode,
             completed = false,
             images = if (resume) it.images else imageRefs,
             usedTokens = if (resume || subagentContinuation || goalContinuation) it.usedTokens else 0,
@@ -574,10 +579,12 @@ class RunManager(
             autoContinueAttempts = if (resume) it.autoContinueAttempts else 0,
         ) }
         val budget = TaskBudget(record.limits, record.usedTokens, record.usedCost, record.elapsedMs)
+        // A subagent continuation of an automation turn keeps the automation's cap, whatever mode it was started with.
+        val startMode = if (record.automationTurnId == turnId) AutomationCeiling.apply(permissionMode, record.automationPermissionMode) else permissionMode
         synchronized(lock) {
             turnIds[sid] = turnId
             // Confirm everything means every action asks, so saved approvals stay out of those runs.
-            allowedTools[sid] = grantStore.start(sid, runWorkspace.displayPath, useSaved = permissionMode != PermissionMode.CONFIRM_ALL)
+            allowedTools[sid] = grantStore.start(sid, runWorkspace.displayPath, useSaved = startMode != PermissionMode.CONFIRM_ALL)
             deltaBuffers[sid] = DeltaBuffers()
         }
 
@@ -624,6 +631,7 @@ class RunManager(
             RunRecovery.context(historyFor(sid).second.withoutSubagentTurns(), record)
         }
         var end: RunFollowUps.End? = null
+        var runEvent: com.aether.app.events.AppEvent? = null
         val startSignal = CompletableDeferred<Unit>()
         // Enter try/finally even if a stop lands before the worker is scheduled.
         val fallback = com.aether.app.llm.FallbackRun(record.fallbackPrimary) {
@@ -631,7 +639,7 @@ class RunManager(
             com.aether.app.llm.effectiveFallback(settings.settings.first().fallbackPolicy, chat.fallbackMode, chat.fallbackOverride)
         }
         // Automation runs are unattended: approvals and questions nobody answers in time count as a denial.
-        val unattended: kotlin.coroutines.CoroutineContext = if (record.automationRunId != null)
+        val unattended: kotlin.coroutines.CoroutineContext = if (record.automationRunId != null || record.automationTurnId == turnId)
             com.aether.app.automation.UnattendedRun(15 * 60_000L) else kotlin.coroutines.EmptyCoroutineContext
         val job = appScope.launch(budget + RecoveryLedger(recoveryMessages) + fallback + unattended, start = kotlinx.coroutines.CoroutineStart.ATOMIC) {
             var promptJob: Job? = null
@@ -697,10 +705,10 @@ class RunManager(
                     // from the very next tool call, not the next message.
                     permissionMode = {
                         val live = runCatching { settings.settings.first().permissionMode }
-                            .getOrDefault(permissionMode)
-                        // An automation's own cap (set when it started) never loosens mid-run.
+                            .getOrDefault(startMode)
+                        // An automation's own cap (set when it started) never loosens mid-run, nor in its subagent continuations.
                         // PermissionMode is declared strictest first.
-                        if (record.automationRunId != null && live.ordinal > permissionMode.ordinal) permissionMode else live
+                        if ((record.automationRunId != null || record.automationTurnId == turnId) && live.ordinal > startMode.ordinal) startMode else live
                     },
                     sessionAllowedTools = allowedTools[sid] ?: mutableSetOf(),
                     workspace = runWorkspace,
@@ -820,6 +828,16 @@ class RunManager(
                     // A goal that will be checked notifies once it is met or stops, not after every turn.
                     val goalPending = completed && mode != AgentMode.PLAN && record.automationRunId == null &&
                         !hasActiveSubagents(sid) && controls.flow(sid).value.let { it.goal?.checking == true && it.queue.isEmpty() }
+                    runEvent = runCatching {
+                        com.aether.app.events.RunEvents.of(
+                            sessionId = sid, projectId = sessions.session(sid)?.projectId,
+                            chatTitle = sessions.session(sid)?.title, isChat = conversation.isChat, mode = mode.name,
+                            initialPromptId = record.initialPromptId, durationMs = usage.third, tokens = usage.first,
+                            completed = completed, cancelled = cancelled, goalPending = goalPending,
+                            automationRunId = record.automationRunId,
+                            turnId = turnId, automationTurnId = record.automationTurnId,
+                            reason = controls.flow(sid).value.reason ?: live.value.error)
+                    }.getOrNull()
                     val result = if (notifyOnFinish && !goalPending) notifyFinished(sid, if (completed) live.value.error else
                         controls.flow(sid).value.reason ?: "Task paused") else null
                     end = RunFollowUps.End(sid, runId,
@@ -833,6 +851,8 @@ class RunManager(
         }
         job.invokeOnCompletion {
             synchronized(lock) { if (jobs[sid] === job) jobs.remove(sid) }
+            // Before the early returns below, so a wake aimed at this chat is not needlessly busy.
+            runEvent?.let { event -> runCatching { appEvents.emit(event) } }
             val ended = end ?: return@invokeOnCompletion
             if (record.automationRunId != null) return@invokeOnCompletion
             val successor = appScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
@@ -1795,6 +1815,24 @@ class RunManager(
         finally { goalCheckSessionIds.update { it - sid } }
     }
 
+    /** The final app event of a goal chat: its turns publish nothing while the goal is checked (repowiki/81-app-events.md §1.1). */
+    private fun emitGoalEnd(sid: String, turnId: String, completed: Boolean, reason: String?) {
+        val saved = controls.flow(sid).value
+        appScope.launch {
+            runCatching {
+                val session = sessions.session(sid)
+                com.aether.app.events.RunEvents.of(
+                    sessionId = sid, projectId = session?.projectId, chatTitle = session?.title,
+                    isChat = com.aether.app.data.ConversationConfig.decode(session?.conversationJson).isChat,
+                    mode = saved.mode, initialPromptId = saved.initialPromptId, durationMs = saved.elapsedMs,
+                    tokens = saved.usedTokens, completed = completed, cancelled = false, goalPending = false,
+                    automationRunId = saved.automationRunId, reason = reason,
+                    turnId = turnId, automationTurnId = saved.automationTurnId,
+                )?.let { appEvents.emit(it) }
+            }
+        }
+    }
+
     private suspend fun checkAndContinueGoal(
         sid: String,
         runId: String,
@@ -1828,11 +1866,17 @@ class RunManager(
             if (!current.checking) {
                 controls.update(sid) { it.copy(goal = if (outcome == GoalVerdict.Outcome.MET)
                     current.copy(status = GoalState.Status.MET, lastReason = verdict.getOrNull()?.reason) else current) }
+                if (outcome == GoalVerdict.Outcome.MET) emitGoalEnd(sid, turnId, completed = true, reason = null)
                 return@withLock followUps.stop(sid)
             }
             fun finish(status: GoalState.Status, reason: String, summary: String, ok: Boolean) {
                 controls.update(sid) { it.copy(goal = current.copy(status = status, lastReason = reason)) }
                 followUps.stop(sid)
+                when (status) {
+                    GoalState.Status.MET -> emitGoalEnd(sid, turnId, completed = true, reason = null)
+                    GoalState.Status.BLOCKED, GoalState.Status.LIMIT -> emitGoalEnd(sid, turnId, completed = false, reason = reason)
+                    else -> Unit
+                }
                 if (notify) appScope.launch { notifyGoal(sid, ok, summary) }
             }
             val judged = verdict.getOrElse { e ->

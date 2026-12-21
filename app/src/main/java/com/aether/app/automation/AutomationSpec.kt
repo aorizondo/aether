@@ -219,7 +219,10 @@ object AutomationSpec {
             }
         }
         TriggerType.CRON -> "cron ${trigger.cron} (${trigger.tz ?: zone})"
-        TriggerType.EVENT -> "on ${trigger.server}/${trigger.event}"
+        TriggerType.EVENT ->
+            if (trigger.server == com.aether.app.events.AppEvents.SERVER) {
+                com.aether.app.events.AppEventCatalog.label(trigger.event.orEmpty(), trigger.args)
+            } else "on ${trigger.server}/${trigger.event}"
     }
 
     private fun tools(json: JsonObject): List<String> {

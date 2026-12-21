@@ -53,6 +53,19 @@ class PluginAutomationSyncTest {
         assertTrue(escape.isFailure)
     }
 
+    private fun eventDef(server: String, event: String) = PluginAutomationDef(
+        "e", "E",
+        JsonObject(mapOf("type" to JsonPrimitive("event"), "server" to JsonPrimitive(server), "event" to JsonPrimitive(event))),
+        PluginAutomationAction(ActionType.PROMPT, prompt = "go"),
+    )
+
+    @Test fun `plugins may use only device events of the aether server`() {
+        assertEquals("device.charging", build(eventDef("aether", "device.charging")).trigger?.event)
+        assertTrue(runCatching { build(eventDef("aether", "run.finished")) }.isFailure)
+        assertTrue(runCatching { build(eventDef("Aether", "automation.finished")) }.isFailure)
+        assertEquals("run.finished", build(eventDef("other", "run.finished")).trigger?.event)
+    }
+
     @Test fun `a new definition is saved as pending`() {
         val plan = PluginAutomationSync.planSync(emptyList(), listOf(build(def())))
         assertEquals(1, plan.size)

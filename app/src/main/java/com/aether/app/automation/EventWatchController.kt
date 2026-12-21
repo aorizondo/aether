@@ -1,5 +1,6 @@
 package com.aether.app.automation
 
+import com.aether.app.events.AppEvents
 import com.aether.app.tools.mcp.EventPosition
 import com.aether.app.tools.mcp.EventUpdate
 import com.aether.app.tools.mcp.EventWatchSpec
@@ -12,7 +13,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emptyFlow
@@ -33,6 +37,9 @@ import java.util.concurrent.atomic.AtomicReference
 interface EventServiceControl {
     fun start()
 }
+
+/** An event whose sinks all returned, reported by [EventWatchController.delivered]. */
+data class DeliveredEvent(val server: String, val event: String, val eventId: String)
 
 /** Automations that share one watch. */
 data class WatchGroup(val key: String, val spec: EventWatchSpec, val automationIds: List<String>)
@@ -67,6 +74,8 @@ class EventWatchController(
     private val _ended = MutableStateFlow<Map<String, String>>(emptyMap())
     private val _overflow = MutableStateFlow<List<EventWatchSpec>>(emptyList())
     private val _ready = MutableStateFlow(false)
+    private val _appWatchCount = MutableStateFlow(0)
+    private val _delivered = MutableSharedFlow<DeliveredEvent>(extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private val _serviceWanted = MutableStateFlow<Boolean?>(null)
     private var supervisor: Job? = null
     private var lastPlan: WatchPlan? = null
@@ -74,6 +83,15 @@ class EventWatchController(
 
     /** Number of watches that are running (ended ones do not count). */
     val watchCount: StateFlow<Int> = _watchCount
+
+    /** Running watches of the built-in server `aether`; a worker waits for that many bus subscribers before it publishes. */
+    val appWatchCount: StateFlow<Int> = _appWatchCount
+
+    /** True once the first reconcile after [start] is done. Never goes back to false. */
+    val watchesReady: StateFlow<Boolean> = _ready
+
+    /** Reports every event after the sinks of all its automations returned (the hand-off point; no replay). */
+    val delivered: SharedFlow<DeliveredEvent> = _delivered
 
     /**
      * What the foreground service should do: null until the first reconcile is done (counts before
@@ -87,7 +105,7 @@ class EventWatchController(
      */
     val endedWatches: StateFlow<Map<String, String>> = _ended
 
-    /** Specs that exceeded [MAX_WATCHES] and are not watched. */
+    /** Specs that exceeded [MAX_WATCHES] (MCP) or [MAX_APP_WATCHES] (app events) and are not watched. */
     val overflowSpecs: StateFlow<List<EventWatchSpec>> = _overflow
 
     fun start() {
@@ -184,7 +202,11 @@ class EventWatchController(
     }
 
     private fun refreshCount() {
-        _watchCount.value = synchronized(lock) { watches.keys.count { it !in _ended.value } }
+        synchronized(lock) {
+            val live = watches.filter { (key, _) -> key !in _ended.value }.values
+            _watchCount.value = live.size
+            _appWatchCount.value = live.count { it.spec.server == AppEvents.SERVER }
+        }
     }
 
     private fun markEnded(key: String, reason: String) {
@@ -210,6 +232,7 @@ class EventWatchController(
                             }
                         }
                         store.saveAfterDelivery(key, update.position)
+                        _delivered.tryEmit(DeliveredEvent(spec.server, spec.event, e.eventId))
                     }
                     is EventUpdate.Position -> store.saveHeartbeat(key, update.position)
                     is EventUpdate.Ended -> markEnded(key, update.reason)
@@ -233,6 +256,9 @@ class EventWatchController(
     companion object {
         const val MAX_WATCHES = 8
 
+        /** Cap for the built-in `aether` app events, separate from [MAX_WATCHES]. */
+        const val MAX_APP_WATCHES = 8
+
         /** One watch per server, event and canonical arguments, shared by every automation using it. */
         fun specKey(spec: EventWatchSpec): String {
             val text = spec.server + "\n" + spec.event + "\n" + canonical(spec.args)
@@ -251,15 +277,23 @@ class EventWatchController(
             return EventWatchSpec(server, event, trigger.args ?: JsonObject(emptyMap()))
         }
 
-        /** Groups eligible automations by spec key; the first [max] groups (oldest automations first) get a watch. */
-        fun plan(tasks: List<AutomationTask>, max: Int = MAX_WATCHES): WatchPlan {
+        /**
+         * Groups eligible automations by spec key (oldest automations first). MCP watches and built-in app
+         * watches have separate caps: the first [max] MCP groups and the first [maxApp] app groups get a watch.
+         */
+        fun plan(tasks: List<AutomationTask>, max: Int = MAX_WATCHES, maxApp: Int = MAX_APP_WATCHES): WatchPlan {
             val groups = LinkedHashMap<String, Pair<EventWatchSpec, MutableList<String>>>()
             tasks.sortedWith(compareBy<AutomationTask>({ it.createdAt }, { it.id })).forEach { task ->
                 val spec = specOf(task) ?: return@forEach
                 groups.getOrPut(specKey(spec)) { spec to mutableListOf() }.second += task.id
             }
             val all = groups.map { (key, value) -> WatchGroup(key, value.first, value.second.toList()) }
-            return WatchPlan(all.take(max), all.drop(max))
+            var mcpCount = 0
+            var appCount = 0
+            val (kept, over) = all.partition { group ->
+                if (group.spec.server == AppEvents.SERVER) appCount++ < maxApp else mcpCount++ < max
+            }
+            return WatchPlan(kept, over)
         }
 
         /** JSON with object keys sorted recursively, so equal arguments always give equal text. */

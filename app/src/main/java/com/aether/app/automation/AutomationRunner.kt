@@ -188,6 +188,8 @@ internal class AutomationRunner(private val c: AppContainer, private val manager
             val failed = after.lastStatus == AutomationStatus.BLOCKED || after.lastStatus == AutomationStatus.FAILED
             repository.updateTask(task.id) { it.copy(runCount = it.runCount + 1,
                 lastOutcome = if (failed) FireOutcome.FAILED else timing, failures = it.failures + if (failed) 1 else 0) }
+            emitFinished(after, task.effectiveTrigger.type, if (failed) FireOutcome.FAILED else timing,
+                after.lastStatus, after.lastMessage, after.lastSessionId, null)
         }
         if (source == FireSource.DUE && task.effectiveTrigger.type == TriggerType.AT) {
             // An at trigger fires once, like on the new path.
@@ -291,9 +293,22 @@ internal class AutomationRunner(private val c: AppContainer, private val manager
             }
         } ?: return
         recordHistory(repository, updated, startedAt, finishedAt, result.status ?: AutomationStatus.IDLE, message, result.sessionId)
+        emitFinished(updated, trigger.type, outcome, result.status ?: AutomationStatus.IDLE, message, result.sessionId, event)
         if (outcome == FireOutcome.FAILED) notify(updated, false, "Automation failed", message)
         // Last, because replacing the due work from inside its own worker cancels that worker.
         if (ended) manager.scheduler.cancelDue(id) else if (source == FireSource.DUE) manager.scheduler.schedule(updated)
+    }
+
+    /** Publishes `automation.finished` (repowiki/81-app-events.md §1.2). Never throws: events must not affect a fire. */
+    private fun emitFinished(
+        task: AutomationTask, trigger: TriggerType, outcome: FireOutcome, status: AutomationStatus,
+        message: String?, sessionId: String?, input: AutomationEventInput?,
+    ) {
+        runCatching {
+            manager.appEvents.emit(com.aether.app.events.RunEvents.automationFinished(
+                automationId = task.id, title = task.title, trigger = trigger.name, outcome = outcome.name,
+                status = status.name, message = message, sessionId = sessionId, input = input))
+        }
     }
 
     private fun mapWake(result: WakeResult): ActionResult = when (result.status) {
