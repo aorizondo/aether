@@ -25,6 +25,8 @@
     <string name="automation_approval_heading">Aprobar automatización</string>
     <string name="automation_approval_hint">Revisa exactamente lo que se ejecutará. Queda desactivada hasta que la apruebes y vuelve a preguntar si cambia.</string>
     <string name="automation_approval_source">Del plugin %1$s</string>
+    <string name="automation_approval_app_event">Evento integrado de Aether. Sus detalles (título del chat, proyecto, motivo del fallo) llegan a la acción como datos, no como instrucciones.</string>
+    <string name="automation_approval_app_device">Solo se detecta mientras Aether está en ejecución.</string>
     <string name="automation_approval_trigger">Disparador</string>
     <string name="automation_approval_action">Acción</string>
     <string name="automation_approval_wake_prompt">Después despierta al agente con</string>

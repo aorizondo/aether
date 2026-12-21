@@ -27,7 +27,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 /**
- * Opt-in foreground service that keeps the process alive while MCP event
+ * Opt-in foreground service that keeps the process alive while MCP and app event
  * watches run. It owns no watches: [EventWatchController] only starts it; once
  * startForeground has run, the service stops itself when the controller reports
  * through [bind] that it is no longer wanted, and shows the watch count.

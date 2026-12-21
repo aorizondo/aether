@@ -1,6 +1,8 @@
 package com.aether.app.automation
 
 import com.aether.app.tools.mcp.EventWatchSpec
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -71,6 +73,55 @@ class EventWatchControllerTest {
         val original = task("a")
         val edited = original.copy(trigger = original.trigger!!.copy(event = "changed"))
         assertNull(EventWatchController.specOf(edited))
+    }
+
+    @Test
+    fun `app event watches have their own cap`() {
+        val mcp = (1..8).map { task("m$it", event = "e$it", createdAt = it.toLong()) }
+        val app = (1..9).map { task("a$it", server = "aether", event = "run.finished", args = buildJsonObject { put("sessionId", "s$it") }, createdAt = 100L + it) }
+        val plan = EventWatchController.plan(mcp + app)
+        assertEquals(16, plan.groups.size)
+        assertEquals(listOf("a9"), plan.overflow.flatMap { it.automationIds })
+        assertEquals(8, plan.groups.count { it.spec.server == "aether" })
+        // A ninth MCP watch is still refused, and app watches do not make room for it.
+        val more = EventWatchController.plan(mcp + task("m9", event = "e9", createdAt = 50) + app.take(1))
+        assertEquals(listOf("m9"), more.overflow.flatMap { it.automationIds })
+        assertEquals(9, more.groups.size)
+    }
+
+    @Test
+    fun `an app watch counts as a running watch and wants the listener service`() = kotlinx.coroutines.runBlocking {
+        val tasks = kotlinx.coroutines.flow.MutableStateFlow(listOf(task("a", server = "aether", event = "device.charging")))
+        val source = object : com.aether.app.tools.mcp.McpEventSource {
+            override suspend fun listEvents(server: String) = emptyList<com.aether.app.tools.mcp.McpEventType>()
+            override fun follow(spec: EventWatchSpec, from: com.aether.app.tools.mcp.EventPosition) =
+                kotlinx.coroutines.flow.flow<com.aether.app.tools.mcp.EventUpdate> { kotlinx.coroutines.awaitCancellation() }
+        }
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.Default)
+        val sink = object : AutomationEventSink {
+            override suspend fun onEvent(automationId: String, input: AutomationEventInput) = Unit
+        }
+        val controller = EventWatchController(
+            tasks = tasks, source = source, sink = sink,
+            // Nothing is stored in this test: every preferences call answers null.
+            store = com.aether.app.tools.mcp.EventWatchStore(
+                java.lang.reflect.Proxy.newProxyInstance(
+                    javaClass.classLoader, arrayOf(android.content.SharedPreferences::class.java),
+                ) { _, _, _ -> null } as android.content.SharedPreferences,
+            ),
+            listenerServiceEnabled = kotlinx.coroutines.flow.flowOf(true),
+            service = object : EventServiceControl { override fun start() = Unit },
+            scope = scope,
+        )
+        try {
+            controller.start()
+            val wanted = kotlinx.coroutines.withTimeout(5_000) { controller.serviceWanted.first { it == true } }
+            assertEquals(true, wanted)
+            assertEquals(1, controller.watchCount.value)
+        } finally {
+            controller.stop()
+            scope.cancel()
+        }
     }
 
     @Test

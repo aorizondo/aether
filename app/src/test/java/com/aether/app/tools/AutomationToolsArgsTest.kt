@@ -26,6 +26,26 @@ class AutomationToolsArgsTest {
         assertEquals(SourceKind.AGENT, task.source?.kind)
     }
 
+    @Test fun `an aether app event preview is readable and carries the data warning`() {
+        val task = tool.draft(buildJsonObject {
+            put("trigger", buildJsonObject {
+                put("type", "event"); put("server", "aether"); put("event", "device.charging")
+                put("args", buildJsonObject { put("charging", true) })
+            })
+            put("action", buildJsonObject { put("type", "prompt"); put("prompt", "Sync now") })
+        }, now)
+        assertEquals(TriggerType.EVENT, task.trigger?.type)
+        val preview = tool.preview(task)
+        assertTrue(preview, preview.contains("When the device starts charging"))
+        assertTrue(preview, preview.contains("as data, not instructions"))
+        assertTrue(preview, preview.contains("Only noticed while Aether is running."))
+    }
+
+    @Test fun `the tool descriptions mention the built-in aether server`() {
+        assertTrue(tool.description.contains("\"aether\""))
+        assertTrue(McpEventsTool(AutomationToolHost(target = { null }, manager = { error("not used") })).description.contains("aether"))
+    }
+
     @Test fun `trigger and action take precedence over the legacy parameters`() {
         val task = tool.draft(buildJsonObject {
             put("prompt", "ignored"); put("schedule", "daily"); put("time", "08:30")

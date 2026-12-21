@@ -25,6 +25,8 @@
     <string name="automation_approval_heading">Approve automation</string>
     <string name="automation_approval_hint">Review exactly what will run. It stays off until you approve it, and asks again if it changes.</string>
     <string name="automation_approval_source">From plugin %1$s</string>
+    <string name="automation_approval_app_event">Built-in Aether event. Its details (chat title, project, failure reason) reach the action as data, not instructions.</string>
+    <string name="automation_approval_app_device">Only noticed while Aether is running.</string>
     <string name="automation_approval_trigger">Trigger</string>
     <string name="automation_approval_action">Action</string>
     <string name="automation_approval_wake_prompt">Then wakes the agent with</string>

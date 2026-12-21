@@ -1,6 +1,13 @@
 # App events: the built-in `aether` event source
 
 Status: design (oracle, VERDICT go), follows PR #10 (`repowiki/80-event-automations-and-code-mode.md`).
+Lane A (bus, catalog, source, composite routing, device monitor, validation, caps, wording, wiring) is
+implemented; lane B (emitters and loop rules) is separate. Nothing was built or run locally; CI is the check.
+Adaptations in lane A: `AppEventSource` takes a `DeviceWatchHost` (implemented by `DeviceEventMonitor`) so
+tests need no Android; `DeviceEventMonitor` takes a `Flow<NetworkState>` mapped from `AutomationNetwork` in
+`AetherApp`; `AutomationToolHost.mcpServerConfigured` lets `list_mcp_events` add the shadow note for a
+configured MCP server named `aether`; the event listener notification wording is now generic
+("Listening for events").
 Branch `feat/app-events`. In-process app events reuse the existing event trigger, approval
 (fingerprint) and watch machinery. The user chose the built-in source option.
 

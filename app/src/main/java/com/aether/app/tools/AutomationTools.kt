@@ -48,6 +48,9 @@ open class AutomationToolHost(
     /** The event types an MCP server offers. The app wiring overrides this; the default reports that events are unavailable. */
     open suspend fun mcpEventTypes(server: String): List<McpEventType> =
         throw UnsupportedOperationException("MCP events are not available")
+
+    /** Whether an MCP server with this name is configured; used to note that it is shadowed for events by "aether". */
+    open fun mcpServerConfigured(server: String): Boolean = false
 }
 
 private fun JsonObject.str(key: String) = this[key]?.takeIf { it !is JsonNull }?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
@@ -94,7 +97,8 @@ class AutomationCreateTool(private val host: AutomationToolHost) : Tool {
         "A prompt action wakes the agent with the prompt in this chat with this chat's model and workspace. A code action runs " +
         "JavaScript without a model and may call tools; it returns nothing, or {state, done, send: {prompt}} to wake the agent. " +
         "A shell action runs a fixed command and, with a prompt, wakes the agent when it exits 0. Event triggers need an MCP " +
-        "server and event type from list_mcp_events. The user always approves what runs before it is saved. " +
+        "server and event type from list_mcp_events; server \"aether\" is Aether's built-in app events (run.finished, run.failed, " +
+        "automation.finished, device.charging, device.network) and needs no MCP server. The user always approves what runs before it is saved. " +
         "Times are the device's local time."
     override val isReadOnly = false
     override val parametersSchema = Schema.obj(
@@ -133,7 +137,11 @@ class AutomationCreateTool(private val host: AutomationToolHost) : Tool {
     internal fun preview(task: AutomationTask): String {
         val action = task.effectiveAction
         return buildString {
-            append("Trigger: ").append(describeTrigger(task.effectiveTrigger)).append('\n')
+            val trigger = task.effectiveTrigger
+            append("Trigger: ").append(describeTrigger(trigger)).append('\n')
+            if (trigger.type == TriggerType.EVENT && trigger.server == com.aether.app.events.AppEvents.SERVER) {
+                com.aether.app.events.AppEventCatalog.notes(trigger.event.orEmpty()).forEach { append(it).append('\n') }
+            }
             append("Action: ").append(actionLabel(action.type)).append('\n')
             append("Permission mode: ").append(task.permissionMode ?: "the app setting").append('\n')
             task.expiresAt?.let { append("Expires: ").append(describeTime(it)).append('\n') }
