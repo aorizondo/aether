@@ -168,7 +168,8 @@ class DeviceConditionWorker(context: Context, params: WorkerParameters) : Corout
         // Wait for the first reconcile and for every app watch to be subscribed, or a published event is missed.
         withTimeoutOrNull(READY_WAIT_MS) {
             watches.watchesReady.first { it }
-            combine(bus.events.subscriptionCount, watches.appWatchCount) { subscribers, appWatches -> subscribers >= appWatches }.first { it }
+            combine(bus.subscribers, watches.appWatchCount) { subscribers: Int, appWatches: Int -> subscribers >= appWatches }
+                .first { ready: Boolean -> ready }
         }
         val event = when (condition) {
             DeviceCondition.CHARGING -> {

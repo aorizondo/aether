@@ -37,6 +37,8 @@ class AppEventBus(
 
     /** Every published event; a slow collector loses the oldest buffered ones (it sees the gap in [BusEvent.seq]). */
     val events: SharedFlow<BusEvent> = flow
+    /** How many collectors are subscribed to [events] right now. */
+    val subscribers: kotlinx.coroutines.flow.StateFlow<Int> get() = flow.subscriptionCount
 
     override fun emit(event: AppEvent) {
         try {
