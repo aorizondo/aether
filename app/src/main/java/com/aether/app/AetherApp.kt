@@ -485,6 +485,7 @@ class AppContainer(val appContext: Context) {
     val deviceEvents = com.aether.app.events.DeviceEventMonitor(
         appContext, appEvents,
         automation.network.state.map { com.aether.app.events.NetworkState(it.connected, it.unmetered) },
+        com.aether.app.events.DeviceState.of(appContext),
     )
     /** Routes the reserved server `aether` to the built-in app events and every other name to MCP. */
     val eventSource = com.aether.app.events.CompositeEventSource(
@@ -530,6 +531,22 @@ class AppContainer(val appContext: Context) {
             automationScope.launch { settings.setEventListenerServiceEnabled(false) }
         }
         eventWatches.start()
+        // WorkManager fallback for "started charging" and "unmetered network" while the process is dead; nothing is
+        // armed while no automation needs it (repowiki/81-app-events.md §1.3-1.4).
+        automationScope.launch {
+            automation.repository.tasks
+                .map { com.aether.app.events.DeviceConditionPlan.wanted(it) }
+                .distinctUntilChanged()
+                .collect { wanted ->
+                    try {
+                        com.aether.app.events.DeviceConditionScheduler.apply(appContext, wanted)
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        android.util.Log.w("DeviceCondition", "Could not arm the device condition work", e)
+                    }
+                }
+        }
         automationScope.launch {
             configurationRevision.collect {
                 try {

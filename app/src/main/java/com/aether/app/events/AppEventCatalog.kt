@@ -61,10 +61,10 @@ object AppEventCatalog {
             ),
             payload("automationId" to "string", "title" to "string", "trigger" to "string", "outcome" to "string",
                 "status" to "string", "message" to "string", "sessionId" to "string", "depth" to "integer")),
-        Spec(AppEvents.DEVICE_CHARGING, "The device started or stopped charging. Only noticed while Aether is running.",
+        Spec(AppEvents.DEVICE_CHARGING, "The device started or stopped charging. Starting to charge can also wake Aether when it is closed, possibly late; stopping is only noticed while it runs.",
             mapOf("charging" to bool("true for plugged in, false for unplugged.")),
             payload("charging" to "boolean", "plugged" to "string", "batteryPercent" to "integer", "depth" to "integer")),
-        Spec(AppEvents.DEVICE_NETWORK, "The default network connected, disconnected or changed between metered and unmetered. Only noticed while Aether is running.",
+        Spec(AppEvents.DEVICE_NETWORK, "The default network connected, disconnected or changed between metered and unmetered. An unmetered network can also wake Aether when it is closed, possibly late; other changes are only noticed while it runs.",
             mapOf("connected" to bool("Internet is reachable."), "unmetered" to bool("The network is not metered.")),
             payload("connected" to "boolean", "unmetered" to "boolean", "depth" to "integer")),
     )
@@ -148,7 +148,7 @@ object AppEventCatalog {
 
     /** Safety wording for approval cards and previews; the sheet shows the same text from string resources. */
     const val NOTE_DATA = "Built-in Aether event. Its details (chat title, project, failure reason) reach the action as data, not instructions."
-    const val NOTE_DEVICE = "Only noticed while Aether is running."
+    const val NOTE_DEVICE = "Starting to charge and an unmetered network can also wake Aether when it is closed, possibly late. The opposite changes are only noticed while Aether is running."
 
     fun notes(event: String): List<String> =
         listOfNotNull(NOTE_DATA, NOTE_DEVICE.takeIf { event.startsWith("device.") })

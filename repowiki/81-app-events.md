@@ -81,12 +81,18 @@ No message text, assistant output or tool output goes into `run.*` data; the age
 - 5 s debounce, then `distinctUntilChanged` on `charging`.
 - Registered only while at least one `device.charging` watch follows (ref-counted in
   `DeviceEventMonitor`).
+- **WorkManager fallback (start only).** While an ACTIVE approved automation needs `device.charging`
+  with `charging` absent or true, the unique work `app-event-charging` (`requiresCharging`) wakes
+  the process when it is dead and publishes the same event (depth 0). See §1.7.
 
 ### 1.4 `device.network`
 
 - Reuse `automation/AutomationNetwork.kt` (`StateFlow` with `connected`, `unmetered`), created in
   `AutomationManager`. No second `NetworkCallback`.
 - `state.drop(1).debounce(10 s).distinctUntilChanged()`. A VPN can mask NOT_METERED (document).
+- **WorkManager fallback (unmetered only).** Unique work `app-event-unmetered`
+  (`NetworkType.UNMETERED`) for `device.network` triggers whose `unmetered` and `connected` filters
+  are absent or true; payload `connected:true, unmetered:true`. See §1.7.
 
 ### 1.5 Android broadcast facts (stated confidence)
 
@@ -96,6 +102,36 @@ No message text, assistant output or tool output goes into `run.*` data; the age
 - ~85%: `RECEIVER_NOT_EXPORTED` still receives protected system broadcasts.
 - ~75%: from Android 14, broadcasts to a cached process are queued/merged until it leaves the
   cached state; without `EventListenerService` (or UI/another FGS) device events may be late.
+
+### 1.7 WorkManager fallback (`events/DeviceConditionWorker.kt`, `events/DeviceState.kt`)
+
+Only the transitions to charging=true and unmetered=true are covered (a constraint cannot express
+the opposite). Android may delay the work; the event is then late. Opposite changes, and everything
+else, are noticed only while Aether runs.
+
+- **Wanted works.** `DeviceConditionPlan.wanted(tasks)` over `EventWatchController.plan(tasks)`
+  (so only automations that get a watch count). `AppContainer.init` collects it from the
+  automation repository; `DeviceConditionScheduler.apply` enqueues the constraint work with
+  `KEEP` for each wanted condition, and cancels it and clears the stored state for the others.
+  Nothing is armed when no such automation exists. It does not depend on the listener service.
+- **Stored state (`DeviceState`, preferences `aether_device_state`).** Per condition `true`, `false`
+  or unknown. `record(v)` stores `v` and returns true only for a new transition to true (stored
+  was false or unknown); this atomic compare-and-set is the single "emit" decision for the live
+  `DeviceEventMonitor` and the worker. False is stored and never reported as a transition by
+  `record`; the monitor still publishes stops itself. `seed(v)` is a baseline (monitor start,
+  scheduler): false is stored, true only while unknown, so a transition the worker has not
+  delivered is not swallowed. A baseline never emits. For the network the stored value is
+  `connected && unmetered`.
+- **Worker run.** Reads the real state (`DeviceProbe`), then `record(actual)`. A new transition:
+  wait (≤ 30 s) for `EventWatchController.watchesReady` and for as many bus subscribers as app
+  watches, publish through `AppEventBus`, and stay alive (≤ 2 min) until
+  `EventWatchController.delivered` reports that event (sinks returned). The state is recorded
+  before publishing, so a kill in between loses that event rather than repeating it.
+- **Follow-up.** Enqueued with `APPEND_OR_REPLACE` under the same unique name, only while the
+  condition is still wanted. Actual true: a work with a 30 min delay and no constraint, which
+  looks again whether the condition ended (false is stored, then constraint-only work).
+  Actual false: constraint-only work. A start and stop that both happen inside one 30 min
+  re-check window while the process is dead is not seen.
 
 ### 1.6 Deferred: `telegram.message.received`
 
@@ -149,15 +185,17 @@ persisted.
   `EventUpdate.Event(event, EventPosition("<epoch>:<seq>", seen + id))`; seq gaps or rate-limit
   drops add `data.missed = n` to the next delivered event. Foreign epoch: live only.
 - At least once inside one process; positions saved by `EventWatchStore` after the action.
-  User text: "App events are noticed only while Aether is running. Changes while it is closed or
-  frozen are missed, and nothing is replayed after a restart."
+  Run and automation events, and the opposite device changes, are noticed only while Aether is
+  running; nothing is replayed after a restart. Starting to charge and an unmetered network are
+  also delivered by the WorkManager fallback (§1.7), possibly late.
 
 ## 5. Safety
 
 - `AutomationSpec.describe` gives readable labels ("When a chat run finishes in Aether (project
   X)", "When the device starts charging"). Approval preview and sheet add: "Built-in Aether event.
   Its details (chat title, project, failure reason) reach the action as data, not instructions.";
-  for `device.*` "Only noticed while Aether is running."; for `automation.finished` without
+  for `device.*` "Starting to charge and an unmetered network can also wake Aether when it is closed,
+  possibly late. The opposite changes are only noticed while Aether is running."; for `automation.finished` without
   `automationId` "Any automation.".
 - Payload 4 KiB at source, then the existing 8 KiB fenced block, 3-block merge, 128 KiB Code Mode
   input. Permission cap unchanged (EVENT defaults to `CONFIRM_RISKY`).
@@ -168,7 +206,7 @@ persisted.
 
 `AppEventCatalogTest`, `AppEventSourceTest` (filter, same-epoch replay, foreign epoch live only,
 `seen` dedupe, gap and rate limit → `missed`, 4 KiB → `truncated`, depth cap, unknown event →
-`Ended`), `CompositeEventSourceTest`, `DeviceTransitionsTest`, `RunEventsTest`, `AppEventLoopTest`;
+`Ended`), `CompositeEventSourceTest`, `DeviceTransitionsTest`, `DeviceStateTest`, `DeviceConditionPlanTest`, `RunEventsTest`, `AppEventLoopTest`;
 extend `EventWatchControllerTest` (separate caps, `serviceWanted`), `PluginAutomationSyncTest`,
 `AutomationToolsArgsTest`.
 

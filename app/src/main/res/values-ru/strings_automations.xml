@@ -26,7 +26,7 @@
     <string name="automation_approval_hint">Проверьте, что именно будет выполняться. Автоматизация остаётся выключенной, пока вы её не подтвердите, и запросит подтверждение снова при изменении.</string>
     <string name="automation_approval_source">От плагина %1$s</string>
     <string name="automation_approval_app_event">Встроенное событие Aether. Его данные (название чата, проект, причина сбоя) попадают в действие как данные, а не как инструкции.</string>
-    <string name="automation_approval_app_device">Замечается только пока Aether запущен.</string>
+    <string name="automation_approval_app_device">Начало зарядки и сеть без ограничения трафика могут разбудить Aether, даже когда он закрыт, возможно с задержкой. Обратные изменения замечаются только пока Aether запущен.</string>
     <string name="automation_approval_trigger">Триггер</string>
     <string name="automation_approval_action">Действие</string>
     <string name="automation_approval_wake_prompt">Затем будит агента запросом</string>

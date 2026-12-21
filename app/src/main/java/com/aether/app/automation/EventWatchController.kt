@@ -13,7 +13,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emptyFlow
@@ -34,6 +37,9 @@ import java.util.concurrent.atomic.AtomicReference
 interface EventServiceControl {
     fun start()
 }
+
+/** An event whose sinks all returned, reported by [EventWatchController.delivered]. */
+data class DeliveredEvent(val server: String, val event: String, val eventId: String)
 
 /** Automations that share one watch. */
 data class WatchGroup(val key: String, val spec: EventWatchSpec, val automationIds: List<String>)
@@ -68,6 +74,8 @@ class EventWatchController(
     private val _ended = MutableStateFlow<Map<String, String>>(emptyMap())
     private val _overflow = MutableStateFlow<List<EventWatchSpec>>(emptyList())
     private val _ready = MutableStateFlow(false)
+    private val _appWatchCount = MutableStateFlow(0)
+    private val _delivered = MutableSharedFlow<DeliveredEvent>(extraBufferCapacity = 16, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     private val _serviceWanted = MutableStateFlow<Boolean?>(null)
     private var supervisor: Job? = null
     private var lastPlan: WatchPlan? = null
@@ -75,6 +83,15 @@ class EventWatchController(
 
     /** Number of watches that are running (ended ones do not count). */
     val watchCount: StateFlow<Int> = _watchCount
+
+    /** Running watches of the built-in server `aether`; a worker waits for that many bus subscribers before it publishes. */
+    val appWatchCount: StateFlow<Int> = _appWatchCount
+
+    /** True once the first reconcile after [start] is done. Never goes back to false. */
+    val watchesReady: StateFlow<Boolean> = _ready
+
+    /** Reports every event after the sinks of all its automations returned (the hand-off point; no replay). */
+    val delivered: SharedFlow<DeliveredEvent> = _delivered
 
     /**
      * What the foreground service should do: null until the first reconcile is done (counts before
@@ -185,7 +202,11 @@ class EventWatchController(
     }
 
     private fun refreshCount() {
-        _watchCount.value = synchronized(lock) { watches.keys.count { it !in _ended.value } }
+        synchronized(lock) {
+            val live = watches.filter { (key, _) -> key !in _ended.value }.values
+            _watchCount.value = live.size
+            _appWatchCount.value = live.count { it.spec.server == AppEvents.SERVER }
+        }
     }
 
     private fun markEnded(key: String, reason: String) {
@@ -211,6 +232,7 @@ class EventWatchController(
                             }
                         }
                         store.saveAfterDelivery(key, update.position)
+                        _delivered.tryEmit(DeliveredEvent(spec.server, spec.event, e.eventId))
                     }
                     is EventUpdate.Position -> store.saveHeartbeat(key, update.position)
                     is EventUpdate.Ended -> markEnded(key, update.reason)

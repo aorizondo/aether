@@ -3,6 +3,7 @@ package com.aether.app.tools
 import com.aether.app.automation.ActionType
 import com.aether.app.automation.SourceKind
 import com.aether.app.automation.TriggerType
+import com.aether.app.events.AppEventCatalog
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -38,7 +39,7 @@ class AutomationToolsArgsTest {
         val preview = tool.preview(task)
         assertTrue(preview, preview.contains("When the device starts charging"))
         assertTrue(preview, preview.contains("as data, not instructions"))
-        assertTrue(preview, preview.contains("Only noticed while Aether is running."))
+        assertTrue(preview, preview.contains(AppEventCatalog.NOTE_DEVICE))
     }
 
     @Test fun `the tool descriptions mention the built-in aether server`() {

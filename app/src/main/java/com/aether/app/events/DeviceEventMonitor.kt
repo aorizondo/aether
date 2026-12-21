@@ -79,12 +79,17 @@ object DeviceTransitions {
 /**
  * Observes power and network changes while at least one `device.*` watch follows (ref-counted per event).
  * Broadcast receivers are context-registered: manifest receivers for POWER_* are not delivered, and nothing
- * is noticed while the process is dead (repowiki/81-app-events.md §1.3-1.5).
+ * is noticed while the process is dead (repowiki/81-app-events.md §1.3-1.5). Starting to charge and an
+ * unmetered network are also delivered by [DeviceConditionWorker] when the process is dead; [state] makes
+ * sure each of those transitions is published once. The initial baseline of a watch never produces an event:
+ * it is stored through [DeviceState.seed] (false is stored, true only while unknown), so a transition the
+ * worker has not delivered yet is not swallowed.
  */
 class DeviceEventMonitor(
     private val context: Context,
     private val emitter: AppEventEmitter,
     private val network: Flow<NetworkState>,
+    private val state: DeviceState,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ) : DeviceWatchHost {
     private val lock = Any()
@@ -119,9 +124,13 @@ class DeviceEventMonitor(
 
     @OptIn(FlowPreview::class)
     private suspend fun watchCharging() {
-        val gate = DeviceTransitions.ChangeGate(batteryIntent()?.let { isCharging(it) } ?: false)
+        val baseline = batteryIntent()?.let { isCharging(it) } ?: false
+        state.seed(DeviceCondition.CHARGING, baseline)
+        val gate = DeviceTransitions.ChangeGate(baseline)
         chargingChanges().debounce(DeviceTransitions.CHARGING_DEBOUNCE_MS).collect { charging ->
             if (!gate.changed(charging)) return@collect
+            // A start already published by the worker is not published again; a stop is always ours.
+            if (!state.record(DeviceCondition.CHARGING, charging) && charging) return@collect
             val battery = batteryIntent()
             val plugged = DeviceTransitions.pluggedName(battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0)
             val percent = DeviceTransitions.percent(
@@ -134,9 +143,15 @@ class DeviceEventMonitor(
 
     @OptIn(FlowPreview::class)
     private suspend fun watchNetwork() {
-        val gate = DeviceTransitions.ChangeGate(network.first())
-        network.drop(1).debounce(DeviceTransitions.NETWORK_DEBOUNCE_MS).collect { state ->
-            if (gate.changed(state)) emitter.emit(DeviceTransitions.networkEvent(state))
+        val baseline = network.first()
+        state.seed(DeviceCondition.UNMETERED, baseline.connected && baseline.unmetered)
+        val gate = DeviceTransitions.ChangeGate(baseline)
+        network.drop(1).debounce(DeviceTransitions.NETWORK_DEBOUNCE_MS).collect { next ->
+            if (!gate.changed(next)) return@collect
+            val unmetered = next.connected && next.unmetered
+            // Only the worker's kind of event (unmetered started) can be a duplicate; every other change is ours.
+            if (!state.record(DeviceCondition.UNMETERED, unmetered) && unmetered) return@collect
+            emitter.emit(DeviceTransitions.networkEvent(next))
         }
     }
 
