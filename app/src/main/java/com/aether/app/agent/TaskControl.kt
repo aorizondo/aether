@@ -51,6 +51,8 @@ data class TaskRecord(
     val automationRunId: String? = null,
     /** The turn an automation started; it stays after [automationRunId] is released, so its subagent continuations emit no run event. */
     val automationTurnId: String? = null,
+    /** The [PermissionMode] name the automation run started with; its subagent continuations never run looser. */
+    val automationPermissionMode: String? = null,
     val completed: Boolean = false,
     val images: List<com.aether.app.core.ImageRef> = emptyList(),
     val queue: List<QueuedPrompt> = emptyList(),
@@ -190,4 +192,14 @@ class RecoveryLedger(messages: List<ChatMessage>) : AbstractCoroutineContextElem
     }
     private fun signature(call: com.aether.app.core.ToolCallData): String =
         call.name + ":" + runCatching { Json.parseToJsonElement(call.argumentsJson).toString() }.getOrDefault(call.argumentsJson)
+}
+
+/** Permission ceiling that follows an automation turn into its subagent continuations. */
+object AutomationCeiling {
+    /** The stricter of [mode] and the stored [name] (PermissionMode is declared strictest first); an unparsable name is the strictest. */
+    fun apply(mode: PermissionMode, name: String?): PermissionMode {
+        if (name == null) return mode
+        val stored = PermissionMode.values().firstOrNull { it.name == name } ?: PermissionMode.values().first()
+        return if (stored.ordinal < mode.ordinal) stored else mode
+    }
 }

@@ -569,6 +569,8 @@ class RunManager(
             initialPromptId = if (resume || subagentContinuation) it.initialPromptId else queuedPromptId ?: "$turnId-user",
             automationRunId = if (resume) it.automationRunId else automationRunId,
             automationTurnId = (if (resume) it.automationRunId else automationRunId)?.let { turnId } ?: it.automationTurnId,
+            automationPermissionMode = if ((if (resume) it.automationRunId else automationRunId) != null)
+                AutomationCeiling.apply(permissionMode, it.automationPermissionMode.takeIf { _ -> resume }).name else it.automationPermissionMode,
             completed = false,
             images = if (resume) it.images else imageRefs,
             usedTokens = if (resume || subagentContinuation || goalContinuation) it.usedTokens else 0,
@@ -577,10 +579,12 @@ class RunManager(
             autoContinueAttempts = if (resume) it.autoContinueAttempts else 0,
         ) }
         val budget = TaskBudget(record.limits, record.usedTokens, record.usedCost, record.elapsedMs)
+        // A subagent continuation of an automation turn keeps the automation's cap, whatever mode it was started with.
+        val startMode = if (record.automationTurnId == turnId) AutomationCeiling.apply(permissionMode, record.automationPermissionMode) else permissionMode
         synchronized(lock) {
             turnIds[sid] = turnId
             // Confirm everything means every action asks, so saved approvals stay out of those runs.
-            allowedTools[sid] = grantStore.start(sid, runWorkspace.displayPath, useSaved = permissionMode != PermissionMode.CONFIRM_ALL)
+            allowedTools[sid] = grantStore.start(sid, runWorkspace.displayPath, useSaved = startMode != PermissionMode.CONFIRM_ALL)
             deltaBuffers[sid] = DeltaBuffers()
         }
 
@@ -635,7 +639,7 @@ class RunManager(
             com.aether.app.llm.effectiveFallback(settings.settings.first().fallbackPolicy, chat.fallbackMode, chat.fallbackOverride)
         }
         // Automation runs are unattended: approvals and questions nobody answers in time count as a denial.
-        val unattended: kotlin.coroutines.CoroutineContext = if (record.automationRunId != null)
+        val unattended: kotlin.coroutines.CoroutineContext = if (record.automationRunId != null || record.automationTurnId == turnId)
             com.aether.app.automation.UnattendedRun(15 * 60_000L) else kotlin.coroutines.EmptyCoroutineContext
         val job = appScope.launch(budget + RecoveryLedger(recoveryMessages) + fallback + unattended, start = kotlinx.coroutines.CoroutineStart.ATOMIC) {
             var promptJob: Job? = null
@@ -701,10 +705,10 @@ class RunManager(
                     // from the very next tool call, not the next message.
                     permissionMode = {
                         val live = runCatching { settings.settings.first().permissionMode }
-                            .getOrDefault(permissionMode)
-                        // An automation's own cap (set when it started) never loosens mid-run.
+                            .getOrDefault(startMode)
+                        // An automation's own cap (set when it started) never loosens mid-run, nor in its subagent continuations.
                         // PermissionMode is declared strictest first.
-                        if (record.automationRunId != null && live.ordinal > permissionMode.ordinal) permissionMode else live
+                        if ((record.automationRunId != null || record.automationTurnId == turnId) && live.ordinal > startMode.ordinal) startMode else live
                     },
                     sessionAllowedTools = allowedTools[sid] ?: mutableSetOf(),
                     workspace = runWorkspace,

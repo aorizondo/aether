@@ -12,6 +12,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequest
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
@@ -51,16 +52,20 @@ object DeviceConditionPlan {
         if (previousMs == null || previousMs <= 0) RECHECK_START_MS else minOf(previousMs * 2, RECHECK_MAX_MS)
 
     /**
-     * The work after a run that saw [actual]. [previousRecheckMs] is the delay of the re-check that ran, null for a
-     * constraint run. Still true re-checks rarely, and not at all when [liveInProcess]: the monitor then sees the
-     * condition end itself and re-arms the constraint. False waits for the constraint again; after a constraint run it
-     * first waits [CONSTRAINT_RETRY_DELAY_MS], or a met constraint with a false probe would run in a tight loop.
+     * The work after a run that saw [actual]; there is always one. [previousRecheckMs] is the delay of the re-check that
+     * ran, null for a constraint run. Still true re-checks rarely: at the longest wait while [liveInProcess] (the monitor
+     * may see the condition end, but nothing guarantees this process lives on), else doubling from 3 h. False waits for
+     * the constraint again; after a constraint run it first waits [CONSTRAINT_RETRY_DELAY_MS], or a met constraint with a
+     * false probe would run in a tight loop.
      */
-    fun followUp(actual: Boolean, previousRecheckMs: Long?, liveInProcess: Boolean): FollowUp? = when {
-        actual && liveInProcess -> null
+    fun followUp(actual: Boolean, previousRecheckMs: Long?, liveInProcess: Boolean): FollowUp = when {
+        actual && liveInProcess -> FollowUp(Next.RECHECK, RECHECK_MAX_MS)
         actual -> FollowUp(Next.RECHECK, nextRecheckDelayMs(previousRecheckMs))
         else -> FollowUp(Next.CONSTRAINT, if (previousRecheckMs == null) CONSTRAINT_RETRY_DELAY_MS else 0L)
     }
+
+    /** The monitor's re-arm replaces pending work (a 3 to 12 h re-check) but never cancels work that is running. */
+    fun rearmReplaces(running: Boolean): Boolean = !running
 
     /** Conditions that are wanted now and were not at the previous arm; none at the first arm of a process (null). */
     fun newlyWanted(previous: Set<DeviceCondition>?, wanted: Set<DeviceCondition>): Set<DeviceCondition> =
@@ -182,10 +187,12 @@ object DeviceConditionScheduler {
             .enqueueUniqueWork(condition.workName, ExistingWorkPolicy.APPEND_OR_REPLACE, request(condition, followUp))
     }
 
-    /** Arms the constraint work again after the live monitor saw the condition end; pending or running work stays (KEEP). */
+    /** Arms the constraint work again after the live monitor saw the condition end; replaces a pending re-check, keeps a running work. */
     fun rearm(context: Context, condition: DeviceCondition) {
-        WorkManager.getInstance(context)
-            .enqueueUniqueWork(condition.workName, ExistingWorkPolicy.KEEP, request(condition, constraintNow))
+        val manager = WorkManager.getInstance(context)
+        val running = manager.getWorkInfosForUniqueWork(condition.workName).get().any { it.state == WorkInfo.State.RUNNING }
+        val policy = if (DeviceConditionPlan.rearmReplaces(running)) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
+        manager.enqueueUniqueWork(condition.workName, policy, request(condition, constraintNow))
     }
 }
 
@@ -205,10 +212,10 @@ class DeviceConditionWorker(context: Context, params: WorkerParameters) : Corout
         // The one decision: only a new transition to true is published, whoever records it first.
         if (state.record(condition, actual)) deliver(container, condition)
         if (condition in DeviceConditionPlan.wanted(container.automation.repository.tasks.value)) {
-            // The live monitor only replaces the re-check while a foreground service keeps this process alive.
-            val live = container.deviceEvents.isActive(condition.event) && container.eventWatches.serviceWanted.value == true
+            // A live monitor only stretches the re-check to the longest wait: this process may be gone at any time.
+            val live = container.deviceEvents.isActive(condition.event)
             val previous = inputData.getLong(KEY_RECHECK_MS, 0L).takeIf { it > 0 }
-            DeviceConditionPlan.followUp(actual, previous, live)?.let { DeviceConditionScheduler.followUp(applicationContext, condition, it) }
+            DeviceConditionScheduler.followUp(applicationContext, condition, DeviceConditionPlan.followUp(actual, previous, live))
         } else {
             state.clear(condition)
         }

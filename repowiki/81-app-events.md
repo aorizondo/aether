@@ -60,6 +60,9 @@ No message text, assistant output or tool output goes into `run.*` data; the age
 - Goal chats: every goal turn is `goalPending`, so the final event comes from the goal check
   (`RunManager.emitGoalEnd`): goal MET → `run.finished`; BLOCKED or LIMIT → `run.failed` with the
   goal's reason. Built through `RunEvents.of`, so R1 (`automationTurnId`) applies.
+  A goal that pauses (failed check, budget used up, `finish(ACTIVE)`) emits nothing: it is not final,
+  the chat resumes when the user replies, and the eventual end emits. Runs on an `automationTurnId`
+  turn (subagent continuations) are also unattended (`UnattendedRun`, 15 min approval timeout). They also keep the automation's permission cap: `automationPermissionMode` is stored with `automationTurnId` and applied as the stricter of it and the passed mode (`AutomationCeiling`), including the live never-loosen rule.
 - Published in `job.invokeOnCompletion` (~:834-835) right after `jobs.remove`, before the early
   returns, so a wake targeting the same chat is not needlessly BUSY. `appEvents.emit` never
   suspends or throws.
@@ -140,9 +143,11 @@ else, are noticed only while Aether runs.
 - **Follow-up.** Enqueued with `APPEND_OR_REPLACE` under the same unique name, only while the
   condition is still wanted (`DeviceConditionPlan.followUp`). Actual true: a work without constraint
   that looks again whether the condition ended; the delay is 3 h and doubles up to 12 h while it
-  stays true (`recheckMs` input data). None is scheduled while the live monitor runs in this
-  process and the foreground service keeps it alive (`serviceWanted`); the monitor then calls
-  `DeviceConditionScheduler.rearm` (constraint work, KEEP) when it sees the condition end.
+  stays true (`recheckMs` input data). While the live monitor runs in this process the delay is the
+  12 h maximum, never "none": nothing guarantees the process lives on (the foreground service can be
+  refused on Android 12+ or stopped). When the monitor sees the condition end it calls
+  `DeviceConditionScheduler.rearm`: constraint work that REPLACEs a pending re-check, but keeps work
+  that is RUNNING (`rearmReplaces`).
   Actual false: constraint work; after a constraint run that saw false (constraint met but not
   validated network, VPN) it has a 15 min initial delay so it cannot loop. A start and stop that
   both happen inside one re-check window while the process is dead is not seen.

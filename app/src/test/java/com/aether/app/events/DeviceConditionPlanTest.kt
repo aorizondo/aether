@@ -66,25 +66,32 @@ class DeviceConditionPlanTest {
     }
 
     @Test fun `a true condition re-checks rarely and the wait doubles up to the cap`() {
-        val plan = DeviceConditionPlan
-        assertEquals(3 * 60 * 60_000L, plan.RECHECK_START_MS)
-        assertEquals(plan.FollowUp(plan.Next.RECHECK, plan.RECHECK_START_MS), plan.followUp(true, null, false))
-        assertEquals(6 * 60 * 60_000L, plan.followUp(true, plan.RECHECK_START_MS, false)!!.delayMs)
-        assertEquals(12 * 60 * 60_000L, plan.followUp(true, 6 * 60 * 60_000L, false)!!.delayMs)
-        assertEquals(plan.RECHECK_MAX_MS, plan.followUp(true, plan.RECHECK_MAX_MS, false)!!.delayMs)
+        assertEquals(3 * 60 * 60_000L, DeviceConditionPlan.RECHECK_START_MS)
+        assertEquals(DeviceConditionPlan.FollowUp(DeviceConditionPlan.Next.RECHECK, DeviceConditionPlan.RECHECK_START_MS),
+            DeviceConditionPlan.followUp(true, null, false))
+        assertEquals(6 * 60 * 60_000L, DeviceConditionPlan.followUp(true, DeviceConditionPlan.RECHECK_START_MS, false).delayMs)
+        assertEquals(12 * 60 * 60_000L, DeviceConditionPlan.followUp(true, 6 * 60 * 60_000L, false).delayMs)
+        assertEquals(DeviceConditionPlan.RECHECK_MAX_MS, DeviceConditionPlan.followUp(true, DeviceConditionPlan.RECHECK_MAX_MS, false).delayMs)
     }
 
-    @Test fun `no re-check while the live monitor sees the condition end`() {
-        assertEquals(null, DeviceConditionPlan.followUp(true, null, true))
-        assertEquals(null, DeviceConditionPlan.followUp(true, DeviceConditionPlan.RECHECK_START_MS, true))
+    @Test fun `a live monitor still leaves a re-check at the longest wait`() {
+        val expected = DeviceConditionPlan.FollowUp(DeviceConditionPlan.Next.RECHECK, DeviceConditionPlan.RECHECK_MAX_MS)
+        assertEquals(expected, DeviceConditionPlan.followUp(true, null, true))
+        assertEquals(expected, DeviceConditionPlan.followUp(true, DeviceConditionPlan.RECHECK_START_MS, true))
     }
 
     @Test fun `a constraint run that saw false waits before the constraint applies again`() {
-        val plan = DeviceConditionPlan
-        assertEquals(plan.FollowUp(plan.Next.CONSTRAINT, plan.CONSTRAINT_RETRY_DELAY_MS), plan.followUp(false, null, false))
-        assertEquals(15 * 60_000L, plan.CONSTRAINT_RETRY_DELAY_MS)
+        assertEquals(DeviceConditionPlan.FollowUp(DeviceConditionPlan.Next.CONSTRAINT, DeviceConditionPlan.CONSTRAINT_RETRY_DELAY_MS),
+            DeviceConditionPlan.followUp(false, null, false))
+        assertEquals(15 * 60_000L, DeviceConditionPlan.CONSTRAINT_RETRY_DELAY_MS)
         // A re-check that saw the condition end arms the constraint at once.
-        assertEquals(plan.FollowUp(plan.Next.CONSTRAINT, 0L), plan.followUp(false, plan.RECHECK_START_MS, false))
+        assertEquals(DeviceConditionPlan.FollowUp(DeviceConditionPlan.Next.CONSTRAINT, 0L),
+            DeviceConditionPlan.followUp(false, DeviceConditionPlan.RECHECK_START_MS, false))
+    }
+
+    @Test fun `the monitor re-arm replaces pending work but not running work`() {
+        assertTrue(DeviceConditionPlan.rearmReplaces(running = false))
+        assertEquals(false, DeviceConditionPlan.rearmReplaces(running = true))
     }
 
     @Test fun `only a condition that was not wanted before is newly wanted`() {
