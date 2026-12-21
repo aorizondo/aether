@@ -23,6 +23,8 @@ class AutomationManager(private val c: AppContainer) {
     internal val gate = Mutex()
     internal val network = AutomationNetwork(c.appContext)
     internal val connection get() = network.state
+    /** Publishes automation.finished (repowiki/81-app-events.md); set by AppContainer. */
+    var appEvents: com.aether.app.events.AppEventEmitter = com.aether.app.events.AppEventEmitter.None
     internal val scheduler = AutomationScheduler(c, repository)
     private val setup = AutomationRunSetup(c)
     internal val agentWake = AgentWake(c, repository, scheduler, setup)

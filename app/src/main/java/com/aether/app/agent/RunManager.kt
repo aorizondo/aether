@@ -76,6 +76,8 @@ class RunManager(
     val controls = TaskControlStore(java.io.File(context.filesDir, "task-controls"))
     val remoteCompletions = RunCompletionStore(java.io.File(context.filesDir, "telegram/run-completions"))
     private val followUps = RunFollowUps(controls)
+    /** Publishes run.finished / run.failed (repowiki/81-app-events.md); set by AppContainer. */
+    var appEvents: com.aether.app.events.AppEventEmitter = com.aether.app.events.AppEventEmitter.None
 
     /** Live, per-session run state the UI mirrors. */
     data class LiveRunState(
