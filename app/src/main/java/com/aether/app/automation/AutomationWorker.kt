@@ -21,8 +21,9 @@ class AutomationWorker(context: Context, params: WorkerParameters) : CoroutineWo
         if (!app.container.runtimePolicy.canRun()) return Result.retry()
         val manager = app.container.automation
         val task = manager.repository.task(taskId) ?: return Result.success()
-        val scheduled = inputData.getBoolean("scheduled", false)
-        if (scheduled && !task.enabled) return Result.success()
+        // Work enqueued by older builds has no kind: scheduled ones are timer fires, the rest manual runs.
+        val kind = inputData.getString(KEY_KIND) ?: if (inputData.getBoolean("scheduled", false)) KIND_DUE else KIND_RUN
+        if (kind == KIND_DUE && task.effectiveLifecycle != AutomationLifecycle.ACTIVE) return Result.success()
         if (!manager.connection.value.allows(task)) return Result.retry()
         try {
             setForeground(getForegroundInfo())
@@ -32,8 +33,11 @@ class AutomationWorker(context: Context, params: WorkerParameters) : CoroutineWo
                     throw AutomationConnectionLost()
                 }
                 try {
-                    manager.execute(taskId, scheduled, inputData.getString(KEY_OCCURRENCE)
-                        ?: task.activeRun?.occurrence ?: task.nextRunAt?.toString() ?: id.toString())
+                    if (kind == KIND_WAKE) manager.agentWake.retryPending(taskId)
+                    else manager.runner.fire(taskId, if (kind == KIND_DUE) FireSource.DUE else FireSource.MANUAL,
+                        due = inputData.getLong(KEY_DUE, -1L).takeIf { it >= 0 },
+                        occurrence = inputData.getString(KEY_OCCURRENCE)
+                            ?: task.activeRun?.occurrence ?: task.nextRunAt?.toString() ?: id.toString())
                 } finally { connectionGuard.cancel() }
             } }
             return if (outcome == AutomationOutcome.RETRY) Result.retry() else Result.success()
@@ -44,11 +48,11 @@ class AutomationWorker(context: Context, params: WorkerParameters) : CoroutineWo
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            manager.repository.task(taskId)?.let { current ->
-                manager.repository.save(current.copy(lastStatus = AutomationStatus.BLOCKED,
-                    lastMessage = "Could not start in the background. Open the app and retry."))
-            }
-            return Result.failure(workDataOf("error" to (e.message ?: "Automation could not start")))
+            manager.repository.updateTask(taskId) { it.copy(lastStatus = AutomationStatus.BLOCKED,
+                lastMessage = "Could not start in the background. Open the app and retry.") }
+            // A timer fire or queued wake must stay armed: failing here would end the chain until the next app start.
+            return if (kind == KIND_DUE || kind == KIND_WAKE) Result.retry()
+            else Result.failure(workDataOf("error" to (e.message ?: "Automation could not start")))
         }
     }
 
@@ -70,5 +74,10 @@ class AutomationWorker(context: Context, params: WorkerParameters) : CoroutineWo
     companion object {
         const val KEY_TASK_ID = "task_id"
         const val KEY_OCCURRENCE = "occurrence"
+        const val KEY_KIND = "kind"
+        const val KEY_DUE = "due"
+        const val KIND_DUE = "due"
+        const val KIND_RUN = "run"
+        const val KIND_WAKE = "wake"
     }
 }

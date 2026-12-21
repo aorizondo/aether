@@ -666,7 +666,8 @@ private fun PluginContentsView(contents: PluginContents) {
     Text(contents.format, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     listOf(R.string.config_instructions to contents.instructions, R.string.config_skills to contents.skills,
         R.string.pm_agents to contents.agents, R.string.config_servers to contents.servers, R.string.pm_hooks to contents.hooks,
-        R.string.pm_command_hooks to contents.commandHooks, R.string.pm_runtimes to contents.runtimes).forEach { (label, values) ->
+        R.string.pm_command_hooks to contents.commandHooks, R.string.automation_plugin_automations to contents.automations,
+        R.string.pm_runtimes to contents.runtimes).forEach { (label, values) ->
         if (values.isNotEmpty()) {
             Text(stringResource(label), style = MaterialTheme.typography.titleSmall)
             values.take(60).forEach { Text(it, style = MaterialTheme.typography.bodySmall, maxLines = 3, overflow = TextOverflow.Ellipsis) }

@@ -23,6 +23,8 @@ import com.aether.app.workspace.WorkspaceManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
@@ -363,7 +365,7 @@ class AppContainer(val appContext: Context) {
         appSettings = settings,
         plugins = pluginManager,
         // Declared below; resolved on each call, after construction.
-        automations = com.aether.app.tools.AutomationToolHost(
+        automations = object : com.aether.app.tools.AutomationToolHost(
             target = { sid ->
                 val session = sessions.session(sid)
                 val project = session?.projectId?.let { db.dao().project(it) }
@@ -373,7 +375,11 @@ class AppContainer(val appContext: Context) {
                 }
             },
             manager = { automation },
-        ),
+        ) {
+            // `mcp` is declared below; resolved on each call, after construction.
+            override suspend fun mcpEventTypes(server: String): List<com.aether.app.tools.mcp.McpEventType> =
+                mcp.listEvents(server)
+        },
     )
     val mcp = com.aether.app.tools.mcp.McpManager(appContext, linuxEnv, keys, codeGraph, configuration)
     val github = com.aether.app.github.GitHubAuth(BuildConfig.GITHUB_CLIENT_ID,
@@ -467,7 +473,23 @@ class AppContainer(val appContext: Context) {
         canRun = runtimePolicy::canRun,
     )
     val githubRepositories = com.aether.app.github.GitHubWorkspaces(this)
-    val automation = com.aether.app.automation.AutomationManager(this)
+    val automation = com.aether.app.automation.AutomationManager(this).also {
+        it.codeRunner = com.aether.app.codemode.CodeModeRuntime(appContext)
+    }
+    val pluginAutomations = com.aether.app.automation.PluginAutomationSync(automation)
+    private val automationScope = kotlinx.coroutines.CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val eventWatches = com.aether.app.automation.EventWatchController(
+        tasks = automation.repository.tasks,
+        source = mcp,
+        sink = automation.eventSink,
+        store = com.aether.app.tools.mcp.EventWatchStore(appContext),
+        listenerServiceEnabled = settings.settings.map { it.eventListenerServiceEnabled }.distinctUntilChanged(),
+        service = com.aether.app.automation.EventListenerService.control(appContext),
+        serverStates = combine(mcp.servers, mcp.statuses) { servers, statuses ->
+            // Config hash and auth state only: tool-call connects and failures must not restart ended watches.
+            servers.associate { it.name to (com.aether.app.tools.mcp.McpEraProbe.configHash(it) + "|" + (statuses[it.name]?.needsAuth == true)) }
+        },
+    )
     val reminders = com.aether.app.reminders.ReminderManager(appContext)
     val clockAlarms = com.aether.app.reminders.ClockAlarms(appContext)
     val projectDeletion = com.aether.app.workspace.ProjectDeletion(this)
@@ -488,6 +510,21 @@ class AppContainer(val appContext: Context) {
     suspend fun refreshGitHubAuth() = linuxEnv.refreshGitHub(shizuku, strict = true)
 
     init {
+        com.aether.app.automation.EventListenerService.bind(eventWatches.watchCount, eventWatches.serviceWanted) {
+            automationScope.launch { settings.setEventListenerServiceEnabled(false) }
+        }
+        eventWatches.start()
+        automationScope.launch {
+            configurationRevision.collect {
+                try {
+                    pluginAutomations.syncAll(this@AppContainer)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    android.util.Log.w("PluginAutomations", "Plugin automation sync failed", e)
+                }
+            }
+        }
         runtimePolicy.start(onBackgroundDisabled = {
             runManager.stopIfBackgroundDisabled()
             if (!runtimePolicy.canRun()) {

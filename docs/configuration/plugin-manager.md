@@ -6,7 +6,7 @@ Open **Settings → Coding → Plugins**. Plugins extend **Code** runs. Personal
 - **Discover** searches featured bundles, your marketplaces, GitHub, npm and the official MCP registry at once. Every card shows what the source reports: GitHub stars, npm downloads a month, when it was last updated, its type and category. Plugins you already have carry an Installed banner that names where they are installed (Global or a project), and an Update button when a newer version is listed. Use the All, Installed, Not installed and Updates buttons to hide what you already have, and the chips to sort by best match, most stars, recently updated, most downloaded, newest, oldest or name, or to filter by type, source, category and setup. Setup separates skills and remote MCP servers, which work right away, from local servers that need Node, Python or another runtime; plugins are checked when installed, so they only appear under Any setup. Stars for listings that only link to a GitHub repository load after the results, at most 24 repositories at a time, and are kept for six hours. Results are published by their authors and are not verified marketplace endorsements. Compatibility is checked against the downloaded files before installation.
 - **Add** accepts an npm package, GitHub repository, local ZIP/TGZ archive or Android document folder. Every source opens a review before installation.
 
-The review lists bundled instruction files, skill names, MCP servers and hooks. Choose the selected project or Global. Project scope follows the workspace identity, rather than the chat that opened Settings. A project installation overrides a global installation of the same plugin name; other plugins remain active. Updates keep the installation's identity, scope and enabled state.
+The review lists bundled instruction files, skill names, agents, MCP servers, hooks and automations. Choose the selected project or Global. Project scope follows the workspace identity, rather than the chat that opened Settings. A project installation overrides a global installation of the same plugin name; other plugins remain active. Updates keep the installation's identity, scope and enabled state.
 
 Changes apply to the next Code run. Running turns keep their captured configuration and immutable bundle files. Updating or uninstalling a plugin does not edit `aether.json`, remove project files, or remove unrelated MCP settings. Files from superseded installations are reclaimed at the next app process start. Installed bundles are app-private and are not automatically shared with collaborators or included in the existing settings-backup format.
 
@@ -54,7 +54,7 @@ server.js                 # optional, self-contained MCP server
 }
 ```
 
-`name` is a stable identifier containing 1–64 lowercase letters, digits or hyphens, starting with a letter or digit. `version` is required. Optional metadata includes `description`, `author` and `homepage`. At least one instruction, valid skill, MCP server or hook is required. Unknown manifest fields are rejected. The [manifest schema](plugin.schema.json) describes the supported structure.
+`name` is a stable identifier containing 1–64 lowercase letters, digits or hyphens, starting with a letter or digit. `version` defaults to `0.0.0`. Optional metadata includes `description`, `author`, `homepage`, `format` and `notes`. At least one instruction, valid skill, agent, MCP server, language server, hook, `bin` folder or automation is required. Unknown manifest fields are ignored with a warning in the review. The [manifest schema](plugin.schema.json) describes the supported structure.
 
 `instructions` contains relative UTF-8 file paths, up to 64 KiB per file and 64,000 bytes in total. Their text joins the Code system prompt. Keep large background material in project references instead. `skills` contains folders of skill subdirectories, each with `SKILL.md`; duplicate skill names inside one bundle are rejected. Explicit project skills retain priority over plugin skills.
 
@@ -66,7 +66,29 @@ server.js                 # optional, self-contained MCP server
 
 Managed local servers run on this phone, including when the selected workspace uses SSH. They need an executable/runtime supported by the app. Ship self-contained server files, use a supported existing executable, or configure a suitable `npx` command for runtime startup. The plugin installer does not install a server's dependencies. Remote servers use native networking.
 
-MCP startup and executable hooks retain the existing exact-definition project approval. Installation does not start a server or grant execution permission. A changed server, hook or resolved secret invalidates its prior approval. Configure variables and encrypted secrets under **Coding → Configuration → Global**. Disabled servers can be installed before their secrets are available. Use the workspace configuration to override a namespaced server when required.
+MCP startup and executable hooks retain the existing exact-definition project approval. Installation does not start a server or grant execution permission. A changed server, hook, automation or resolved secret invalidates its prior approval. Configure variables and encrypted secrets under **Coding → Configuration → Global**. Disabled servers can be installed before their secrets are available. Use the workspace configuration to override a namespaced server when required.
+
+### Automations
+
+A plugin can propose automations with an `automations` array:
+
+```json
+{"automations":[
+  {"id":"inbox","name":"Watch inbox",
+   "trigger":{"type":"event","server":"beeper","event":"message.received"},
+   "action":{"type":"code","codeFile":"automations/inbox.js"}},
+  {"id":"morning","name":"Morning summary",
+   "trigger":{"type":"cron","cron":"0 9 * * 1-5"},
+   "action":{"type":"prompt","prompt":"Summarize what changed overnight."}}
+]}
+```
+
+- `id` is unique in the plugin (1–64 lowercase letters, digits or hyphens). `name` is the title in the Automations screen.
+- `trigger` is `manual`, `every` (at least 15 minutes), `cron` or `event`. `at` triggers are not allowed in plugins.
+- `action` is `prompt` (`prompt`), `code` (`codeFile`, a JavaScript file inside the bundle, no `..`) or `shell` (`command`, with an optional `prompt` that wakes the agent when the command exits 0). The code file is at most 64 KiB. It is scanned when the plugin is read: `import`, `require(`, `eval(`, `Function(`, computed `tools[...]`, `globalThis`, `this.tools`, internal `__` helpers and unicode escapes in identifiers are rejected, and the tool paths it calls are listed for approval. The scan is advisory; only the listed paths can be called when the automation runs.
+- `expires` is an optional ISO instant.
+
+Installing a plugin never starts an automation. Each one appears under **Waiting for approval** in the Automations screen, where the approval sheet shows the trigger, the full code or command, the tools it may call, the permission mode (default *Confirm risky actions*), and, for global plugins, the project and model. A code action needs no model of its own and then uses the default model when it wakes the agent. Approval is refused if the definition changed after the sheet was shown. A changed definition or code file asks again; an unchanged one keeps the user's choice, including a decline. Uninstalling the plugin or switching it off in its scope deletes its automations; switching a global plugin off in a project pauses the ones bound to that project. A definition that stops building is paused and listed under **Plugin automation problems**. A project installation wins over a global one of the same name in that project. The automations are part of the plugin's workspace trust hash, so a change also asks for trust again.
 
 Hooks require a standalone JavaScript entry. They run in Android's isolated JavaScript runtime, with no Node `require`, filesystem or network bridge. Supported events, return values, time and memory limits are described in the [configuration guide](README.md#restricted-plugins). Skills and static instructions do not require that runtime.
 

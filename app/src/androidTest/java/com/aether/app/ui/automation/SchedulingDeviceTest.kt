@@ -51,6 +51,14 @@ class SchedulingDeviceTest {
                 for ((index, task) in tasks.withIndex()) {
                     if (task.schedule == AutomationSchedule.HOURLY) c.automation.save(task)
                     else c.automation.repository.save(task)
+                    if (task.schedule == AutomationSchedule.HOURLY) {
+                        // Saving arms the unified scheduler: one chained due work and a stored next due.
+                        val due = c.automation.repository.task(task.id)?.nextRunAt
+                        assertNotNull(due); assertTrue(due!! > System.currentTimeMillis())
+                        val armed = WorkManager.getInstance(c.appContext).getWorkInfosForUniqueWork("automation-due-${task.id}").get()
+                        assertTrue(armed.any { !it.state.isFinished })
+                        assertTrue(WorkManager.getInstance(c.appContext).getWorkInfosForUniqueWork("automation-schedule-${task.id}").get().all { it.state.isFinished })
+                    }
                     awaitText(task.title)
                     scrollTo("Delete")
                     assertWithinWindow("Delete")
@@ -63,8 +71,10 @@ class SchedulingDeviceTest {
                     scrollTo("Delete"); tap("Delete"); tap("Delete automation")
                     withTimeout(10000) { while (c.automation.repository.task(task.id) != null) delay(50) }
                     assertNull(AutomationRepository(c.appContext).task(task.id))
-                    val work = WorkManager.getInstance(c.appContext).getWorkInfosForUniqueWork("automation-schedule-${task.id}").get()
-                    assertTrue(work.all { it.state.isFinished })
+                    for (name in listOf("automation-due-${task.id}", "automation-schedule-${task.id}")) {
+                        val work = WorkManager.getInstance(c.appContext).getWorkInfosForUniqueWork(name).get()
+                        assertTrue(work.all { it.state.isFinished })
+                    }
                     awaitText("Create your first automation")
                 }
             }
@@ -136,8 +146,9 @@ class SchedulingDeviceTest {
             assertEquals(project, task.projectId); assertEquals(provider.id, task.providerId); assertEquals("fixture-main", task.model)
             assertEquals(draft, task.prompt); assertTrue(task.unmeteredOnly)
             assertTrue(task.scheduledAt!! > System.currentTimeMillis())
-            val work = WorkManager.getInstance(c.appContext).getWorkInfosForUniqueWork("automation-schedule-${task.id}").get().single()
+            val work = WorkManager.getInstance(c.appContext).getWorkInfosForUniqueWork("automation-due-${task.id}").get().single { !it.state.isFinished }
             assertEquals(NetworkType.UNMETERED, work.constraints.requiredNetworkType)
+            assertEquals(task.scheduledAt, c.automation.repository.task(task.id)?.nextRunAt)
             assertEquals(task, AutomationRepository(c.appContext).task(task.id))
             await { it.text?.toString()?.startsWith("Scheduled ") == true }; screenshot("schedule-chat-row")
             tap("Open scheduled messages"); awaitText("Edit schedule")

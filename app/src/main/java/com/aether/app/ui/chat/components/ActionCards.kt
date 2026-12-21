@@ -228,6 +228,9 @@ internal fun ApprovalCard(
                 Spacer(Modifier.height(10.dp))
                 if (isPkg) {
                     CodePanel(preview)
+                } else if (isSchedule) {
+                    // The whole text of what will run unattended, scrollable, never clipped.
+                    CodePanel(preview, maxHeight = 360.dp)
                 } else {
                     DiffView(preview)
                 }

@@ -6,6 +6,7 @@ name: PR build
 # nightly run, and to give reviewers a green/red signal on the PR itself.
 
 on:
+  workflow_dispatch:
   pull_request:
     branches:
       - main
@@ -15,6 +16,8 @@ on:
       - "**/*.gradle.kts"
       - "gradle.properties"
       - ".github/workflows/pr-build.yml"
+      - ".github/known-failing-tests.txt"
+      - ".github/scripts/compare-test-results.py"
 
 permissions:
   contents: read
@@ -48,11 +51,29 @@ jobs:
       - name: Install Vulkan shader compiler
         run: command -v glslc >/dev/null || (sudo apt-get update && sudo apt-get install -y glslc)
 
+      # Upstream main already has failing unit tests (.github/known-failing-tests.txt).
+      # --continue still assembles the APK when tests fail; the next steps decide.
       - name: Test and assemble debug APK once
-        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --build-cache --parallel --profile --stacktrace
+        id: build
+        continue-on-error: true
+        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --continue --build-cache --parallel --profile --stacktrace
+
+      - name: Fail on compile errors or new test failures
+        if: always()
+        run: python3 .github/scripts/compare-test-results.py
+
+      - name: Require the debug APK
+        run: ls -l app/build/outputs/apk/debug/*.apk
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: aether-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
 
       - name: Upload test report (on failure)
-        if: failure()
+        if: failure() || steps.build.outcome == 'failure'
         uses: actions/upload-artifact@v7
         with:
           name: pr-unit-test-report

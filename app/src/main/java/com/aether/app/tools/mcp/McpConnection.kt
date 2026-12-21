@@ -16,7 +16,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -36,8 +38,8 @@ enum class ConnectionState { CONNECTING, READY, DEAD }
  * JSON-RPC 2.0 client for one MCP server over any supported transport:
  * stdio (child process), Streamable HTTP, or the legacy HTTP+SSE transport.
  * Implements the minimal surface Aether needs:
- * initialize → tools/list → tools/call. Server-initiated requests and
- * notifications are ignored.
+ * initialize → tools/list → tools/call. Server notifications go to
+ * [onNotification]; server requests get a ping reply or method-not-found.
  *
  * [processFactory] is injectable so tests can drive the stdio protocol
  * against an in-process double instead of a real subprocess.
@@ -60,6 +62,12 @@ class McpConnection(
     private val _state = MutableStateFlow(ConnectionState.CONNECTING)
     val stateFlow: MutableStateFlow<ConnectionState> = _state
     val state: ConnectionState get() = _state.value
+
+    /**
+     * Receives every server notification (a message with `method` and no `id`)
+     * on the connection's reader coroutine; keep it quick and non-blocking.
+     */
+    @Volatile var onNotification: ((method: String, params: JsonObject?) -> Unit)? = null
 
     private var transport: McpTransport? = null
     private var stdio: StdioTransport? = null
@@ -98,6 +106,10 @@ class McpConnection(
             } catch (_: Exception) {
                 // Cancelled.
             }
+            // The transport ended (EOF, error or close): nothing can answer anymore.
+            _state.value = ConnectionState.DEAD
+            val closed = ToolFailure("MCP server '$serverName' closed the connection")
+            pending.values.forEach { it.completeExceptionally(closed) }
         }
         try {
             t.start(cwd)
@@ -119,7 +131,9 @@ class McpConnection(
             notify("notifications/initialized")
             val listed = rpc("tools/list", buildJsonObject {}, handshakeTimeoutMs)
             tools = parseTools(listed["result"])
-            _state.value = ConnectionState.READY
+            if (!_state.compareAndSet(ConnectionState.CONNECTING, ConnectionState.READY)) {
+                throw ToolFailure("MCP server '$serverName' closed the connection during startup")
+            }
         } catch (e: McpAuthRequiredException) {
             close()
             throw e
@@ -184,6 +198,9 @@ class McpConnection(
         val deferred = CompletableDeferred<JsonObject>()
         pending[id] = deferred
         try {
+            if (_state.value == ConnectionState.DEAD) {
+                throw ToolFailure("MCP server '$serverName' closed the connection")
+            }
             val line = buildJsonObject {
                 put("jsonrpc", "2.0")
                 put("id", id)
@@ -217,11 +234,43 @@ class McpConnection(
     /** Runs on the connection scope until the transport's incoming channel closes. */
     private fun handleLine(line: String) {
         val obj = runCatching { json.parseToJsonElement(line).jsonObject }.getOrNull() ?: return
-        // Server-initiated requests and notifications carry "method"; we only
-        // correlate responses (id + result/error).
-        if (obj.containsKey("method")) return
+        val method = obj["method"]?.let { (it as? JsonPrimitive)?.contentOrNull }
+        if (method != null) {
+            val rawId = obj["id"]?.takeIf { it !is JsonNull }
+            if (rawId == null) {
+                val params = obj["params"] as? JsonObject
+                runCatching { onNotification?.invoke(method, params) }
+            } else {
+                replyToServerRequest(rawId, method)
+            }
+            return
+        }
         val id = obj["id"]?.let { runCatching { it.jsonPrimitive.intOrNull }.getOrNull() } ?: return
         pending.remove(id)?.complete(obj)
+    }
+
+    /** Answers a server-initiated request: `{}` for ping, method-not-found for the rest. */
+    private fun replyToServerRequest(id: JsonElement, method: String) {
+        val t = transport ?: return
+        val line = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", id)
+            if (method == "ping") {
+                put("result", buildJsonObject {})
+            } else {
+                putJsonObject("error") {
+                    put("code", -32601)
+                    put("message", "Method not found: $method")
+                }
+            }
+        }.toString()
+        scope.launch {
+            try {
+                writeMutex.withLock { t.send(line) }
+            } catch (_: Exception) {
+                // Best effort; a broken transport surfaces through the reader loop.
+            }
+        }
     }
 
     private fun parseTools(result: JsonElement?): List<McpToolInfo> {

@@ -2,29 +2,125 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Aether plugin bundle",
   "type": "object",
-  "additionalProperties": false,
-  "required": ["name", "version"],
+  "additionalProperties": true,
+  "required": ["name"],
   "anyOf": [
     {"required": ["instructions"], "properties": {"instructions": {"minItems": 1}}},
     {"required": ["skills"], "properties": {"skills": {"minItems": 1}}},
     {"required": ["hooks"], "properties": {"hooks": {"minItems": 1}}},
+    {"required": ["commandHooks"], "properties": {"commandHooks": {"minItems": 1}}},
+    {"required": ["agents"], "properties": {"agents": {"minProperties": 1}}},
+    {"required": ["lsp"], "properties": {"lsp": {"minProperties": 1}}},
+    {"required": ["bin"], "properties": {"bin": {"minItems": 1}}},
+    {"required": ["automations"], "properties": {"automations": {"minItems": 1}}},
     {"required": ["mcp"], "properties": {"mcp": {"type": "object", "minProperties": 1}}}
   ],
   "if": {"required": ["hooks"], "properties": {"hooks": {"minItems": 1}}},
   "then": {"required": ["entry"]},
   "properties": {
     "name": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$"},
-    "version": {"type": "string", "minLength": 1, "maxLength": 80},
-    "description": {"type": "string", "maxLength": 2000},
+    "version": {"type": "string", "maxLength": 80, "default": "0.0.0"},
+    "description": {"type": "string", "maxLength": 4000},
     "author": {"type": "string"},
     "homepage": {"type": "string"},
+    "format": {"type": "string", "description": "Where the bundle came from, such as Aether or Claude Code plugin. Informational."},
+    "notes": {"type": "array", "items": {"type": "string"}, "description": "Notes shown to the user when the plugin is reviewed."},
     "entry": {"type": "string", "pattern": "\\.js$"},
     "instructions": {"$ref": "#/$defs/paths"},
     "skills": {"$ref": "#/$defs/paths"},
+    "bin": {"$ref": "#/$defs/paths"},
     "hooks": {"type": "array", "uniqueItems": true, "items": {"enum": ["session.start", "message.received", "prompt.before", "tool.before", "tool.after", "session.end"]}},
+    "commandHooks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["event"],
+        "properties": {
+          "event": {"type": "string"},
+          "type": {"enum": ["command", "prompt", "agent"], "default": "command"},
+          "command": {"type": "string"},
+          "prompt": {"type": "string"},
+          "matcher": {"type": "string"},
+          "timeout": {"type": "integer", "minimum": 1, "maximum": 3600},
+          "source": {"type": "string"}
+        }
+      }
+    },
+    "agents": {
+      "type": "object",
+      "propertyNames": {"pattern": "^[a-zA-Z0-9_-]{1,64}$"},
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "description": {"type": "string"},
+          "instructions": {"$ref": "#/$defs/paths"},
+          "tools": {"type": "object", "additionalProperties": {"type": "boolean"}},
+          "allowedTools": {"type": "array", "items": {"type": "string"}},
+          "model": {"type": "string"}
+        }
+      }
+    },
+    "lsp": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["command"],
+        "properties": {
+          "command": {"type": "string"},
+          "args": {"type": "array", "items": {"type": "string"}},
+          "extensions": {"type": "object", "additionalProperties": {"type": "string"}},
+          "env": {"type": "object", "additionalProperties": {"type": "string"}},
+          "initializationOptions": {"type": "object"}
+        }
+      }
+    },
+    "settings": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "title": {"type": "string"},
+          "description": {"type": "string"},
+          "default": {"type": ["string", "number", "boolean"]},
+          "sensitive": {"type": "boolean"},
+          "required": {"type": "boolean"}
+        }
+      }
+    },
+    "automations": {
+      "type": "array",
+      "maxItems": 32,
+      "description": "Automations the plugin proposes. Each stays off until the user approves it, and asks again when it changes.",
+      "items": {"$ref": "#/$defs/automation"}
+    },
     "mcp": {"$ref": "../aether.schema.json#/properties/mcp"}
   },
   "$defs": {
-    "paths": {"type": "array", "maxItems": 32, "items": {"type": "string", "minLength": 1}}
+    "paths": {"type": "array", "maxItems": 32, "items": {"type": "string", "minLength": 1}},
+    "automation": {
+      "type": "object",
+      "required": ["id", "name", "trigger", "action"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,63}$", "description": "Unique inside the plugin."},
+        "name": {"type": "string", "minLength": 1, "maxLength": 120},
+        "trigger": {
+          "description": "An at trigger is not allowed in plugins. An every interval is at least 15 minutes.",
+          "oneOf": [
+            {"type": "object", "required": ["type"], "properties": {"type": {"const": "manual"}}},
+            {"type": "object", "required": ["type", "every"], "properties": {"type": {"const": "every"}, "every": {"type": "string", "examples": ["2 hours", "30m"]}}},
+            {"type": "object", "required": ["type", "cron"], "properties": {"type": {"const": "cron"}, "cron": {"type": "string", "examples": ["0 9 * * 1-5"]}, "tz": {"type": "string"}}},
+            {"type": "object", "required": ["type", "server", "event"], "properties": {"type": {"const": "event"}, "server": {"type": "string"}, "event": {"type": "string"}, "args": {"type": "object"}}}
+          ]
+        },
+        "action": {
+          "oneOf": [
+            {"type": "object", "required": ["type", "prompt"], "properties": {"type": {"const": "prompt"}, "prompt": {"type": "string", "minLength": 1}}},
+            {"type": "object", "required": ["type", "codeFile"], "properties": {"type": {"const": "code"}, "codeFile": {"type": "string", "description": "A JavaScript file inside the bundle. The tools it calls are read from the code and shown at approval."}, "args": {}}},
+            {"type": "object", "required": ["type", "command"], "properties": {"type": {"const": "shell"}, "command": {"type": "string", "minLength": 1}, "prompt": {"type": "string", "description": "Wakes the agent when the command exits 0."}}}
+          ]
+        },
+        "expires": {"type": "string", "format": "date-time"}
+      }
+    }
   }
 }

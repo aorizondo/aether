@@ -127,7 +127,8 @@ internal class AndroidTelegramAgentBridge(private val c: AppContainer, private v
         val decision = if (matches && running) when {
             live.pendingApproval != null -> live.pendingApproval.let {
                 TelegramDecision("approval", it.call.id, it.toolDescription,
-                    "${it.call.name}\n${it.call.argumentsJson}" + (it.diffPreview?.let { diff -> "\n\n$diff" } ?: ""), fingerprint = RemotePromptIdentity.approval(it)) }
+                    if (com.aether.app.agent.NotificationActionReceiver.needsAppReview(it)) "${it.call.name}\nReview this in the app. It cannot be approved from Telegram." else "${it.call.name}\n${it.call.argumentsJson}" + (it.diffPreview?.let { diff -> "\n\n$diff" } ?: ""), fingerprint = RemotePromptIdentity.approval(it),
+                    options = if (com.aether.app.agent.NotificationActionReceiver.needsAppReview(it)) listOf("deny") else emptyList()) }
             live.pendingQuestion != null -> live.pendingQuestion.let {
                 TelegramDecision("question", it.callId, it.question, if (it.multiSelect) "Reply with all the options you want, separated by commas." else "Choose an option or type your answer.", it.options, RemotePromptIdentity.question(it)) }
             live.pendingEnvironment != null -> live.pendingEnvironment.let {
@@ -150,7 +151,8 @@ internal class AndroidTelegramAgentBridge(private val c: AppContainer, private v
         runs.controls.update(sessionId) { it.copy(status = "idle", queue = emptyList(), completed = false, reason = "Stopped from Telegram") }
     }
     override suspend fun decide(sessionId: String, turnId: String, callId: String, kind: String, value: String, fingerprint: String?): Boolean = when (kind) {
-        "approval" -> runs.respondToRemoteApproval(sessionId, turnId, callId, value == "approve", fingerprint)
+        "approval" -> if (runs.live(sessionId).value.pendingApproval?.let { com.aether.app.agent.NotificationActionReceiver.needsAppReview(it) } == true && value == "approve") false
+            else runs.respondToRemoteApproval(sessionId, turnId, callId, value == "approve", fingerprint)
         "question" -> runs.respondToRemoteQuestion(sessionId, turnId, callId, value, fingerprint)
         "environment" -> runs.respondToRemoteEnvironment(sessionId, turnId, callId, value == "install", fingerprint)
         else -> false

@@ -174,6 +174,7 @@ class ToolRegistry(private val tools: List<Tool>) {
                 baseTools += AutomationCreateTool(automations)
                 baseTools += AutomationListTool(automations)
                 baseTools += AutomationManageTool(automations)
+                baseTools += McpEventsTool(automations)
             }
             if (dhizuku != null && deviceAccess != null) baseTools += DeviceOwnerShellTool(dhizuku, deviceAccess)
             if (pullRequests != null) baseTools += GitHubCreatePullRequestTool(pullRequests, sessionMessages)

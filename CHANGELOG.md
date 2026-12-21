@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **Event, interval and cron automations**: automations can now run every N minutes or hours (at least 15), on a five-field cron expression with an optional time zone, or when an MCP server pushes an event. Existing automations keep working unchanged. Actions can send a prompt, run Code Mode JavaScript, or run a shell command, and code and shell actions wake the agent only when their condition holds. Event data reaches the agent as fenced data capped at 8 KiB, and unattended approvals that nobody answers count as denied after 15 minutes. Unattended runs use the stricter of the app's permission mode and the automation's own, and the approval card shows everything that will run; automation approvals cannot be approved from notifications or Telegram.
+- **Plugin automations**: plugins can declare automations in `plugin.json`. Each one waits in a Waiting for approval section until you approve exactly what will run, and asks again when it changes. Ones that stop building are paused and listed under Plugin automation problems.
+- **MCP events**: `list_mcp_events` shows the events a server offers, and watches resume from a saved cursor after a reconnect. Settings can keep an opt-in foreground listener running with a Stop action. Servers that only speak the older protocol offer no events.
+- **Code Mode**: MCP, plugin language-server and configuration reference tools sit behind one `execute` tool that runs JavaScript on the device, keeping most tool schemas out of the model context. It is on by default and falls back to direct tools when the WebView sandbox cannot run it. A program gets 120 seconds of JavaScript time, where waiting for approvals does not count, within 15 minutes overall.
+
 ## 4.1 (2026-11-25)
 
 ### Added

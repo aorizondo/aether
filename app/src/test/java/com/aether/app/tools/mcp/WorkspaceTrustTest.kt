@@ -52,6 +52,20 @@ class WorkspaceTrustTest {
     }
 
     @Test
+    fun `a plugin's automations are part of its hash`() {
+        fun def(prompt: String) = com.aether.app.automation.PluginAutomationDef("a", "A",
+            kotlinx.serialization.json.JsonObject(mapOf("type" to kotlinx.serialization.json.JsonPrimitive("manual"))),
+            com.aether.app.automation.PluginAutomationAction(com.aether.app.automation.ActionType.PROMPT, prompt = prompt))
+        val withAutomation = config.copy(plugins = listOf(lint.copy(automations = listOf(def("one")))))
+        val edited = config.copy(plugins = listOf(lint.copy(automations = listOf(def("two")))))
+        val base = items().first { it.key == "plugin:lint" }.hash
+        val first = items(withAutomation).first { it.key == "plugin:lint" }.hash
+        assertNotEquals(base, first)
+        assertNotEquals(first, items(edited).first { it.key == "plugin:lint" }.hash)
+        assertEquals(first, items(withAutomation).first { it.key == "plugin:lint" }.hash)
+    }
+
+    @Test
     fun `ask new only keeps running approved items after they change`() {
         val record = WorkspaceTrust.approve(WorkspaceTrustRecord(mode = WorkspaceTrustMode.ASK_NEW), items(), 1)
         val changed = config.copy(servers = listOf(files.copy(args = listOf("other"))),

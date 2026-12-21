@@ -16,12 +16,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.MapSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -39,7 +43,7 @@ class McpManager(
     private val keys: KeyStoreManager,
     private val codeGraph: com.aether.app.data.env.CodeGraphManager? = null,
     private val configuration: com.aether.app.config.AetherConfigRepository? = null,
-) {
+) : McpEventSource {
 
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true }
     private val storeFile = File(context.filesDir, "mcp-servers.json")
@@ -138,8 +142,11 @@ class McpManager(
     }
 
     private suspend fun persist(list: List<McpServerConfig>) {
-        _servers.value.filter { previous -> list.none { it == previous } }.forEach { disconnect(it.name) }
+        val removed = _servers.value.filter { previous -> list.none { it == previous } }
+        removed.forEach { disconnect(it.name) }
         _servers.value = list
+        // After publishing: a watch that reconnects now sees the new config, not the one being closed.
+        removed.forEach { closeEventListener(it.name) }
         ioLock.withLock {
             withContext(Dispatchers.IO) {
                 runCatching {
@@ -698,6 +705,27 @@ class McpManager(
         }
     }
 
+    /** Refreshes the stored token now, even if it looks valid (a 401 says otherwise). False when no refresh was possible. */
+    private suspend fun forceRefreshToken(name: String): Boolean {
+        val refreshToken = loadOAuthState(name)?.refreshToken ?: return false
+        val mutex = synchronized(oauthMutexes) { oauthMutexes.getOrPut(name) { Mutex() } }
+        return mutex.withLock {
+            val current = loadOAuthState(name) ?: return@withLock false
+            val refreshed = runCatching {
+                McpOAuth.refreshTokens(httpClient, current.context, current.refreshToken ?: refreshToken)
+            }.getOrNull() ?: return@withLock false
+            saveOAuthState(
+                name,
+                current.copy(
+                    accessToken = refreshed.accessToken,
+                    refreshToken = refreshed.refreshToken ?: current.refreshToken,
+                    expiresAtMs = refreshed.expiresAtMs,
+                ),
+            )
+            true
+        }
+    }
+
     private fun loadOAuthState(name: String): McpOAuthState? = runCatching {
         keys.mcpOAuthState(name)?.let { json.decodeFromString<McpOAuthState>(it) }
     }.getOrNull()
@@ -706,9 +734,216 @@ class McpManager(
         runCatching { keys.putMcpOAuthState(name, json.encodeToString(McpOAuthState.serializer(), state)) }
     }
 
+    // --- MCP Events (dedicated listener connections, protocol 2026-07-28) ----------
+
+    private class EventListener(
+        val config: McpServerConfig,
+        val client: McpModernClient,
+    )
+
+    private val eventListeners = HashMap<String, EventListener>()
+    private val eraProbe = McpEraProbe(PrefsEraCache(context))
+    private val eventTypeCache = ConcurrentHashMap<String, Pair<Long, List<McpEventType>>>()
+    private val _eventSupport = MutableStateFlow<Map<String, McpEventSupport>>(emptyMap())
+
+    /** Per server: whether it offers events, from the last listener attempt (empty until one was made). */
+    val eventSupport: StateFlow<Map<String, McpEventSupport>> = _eventSupport
+
+    private fun setEventSupport(name: String, support: McpEventSupport) {
+        _eventSupport.update { it + (name to support) }
+    }
+
+    /** Closes the listener of [name] (config changed, server removed or app shutting down). */
+    fun closeEventListener(name: String) {
+        synchronized(eventListeners) { eventListeners.remove(name) }?.client?.close()
+        eventTypeCache.remove(name)
+        _eventSupport.update { it - name }
+    }
+
+    fun closeEventListeners() {
+        val names = synchronized(eventListeners) { eventListeners.keys.toList() }
+        names.forEach { closeEventListener(it) }
+    }
+
+    /** Watches and listings currently using the listener of a server; at zero the listener is released. */
+    private val eventUsers = HashMap<String, Int>()
+
+    private fun retainEventListener(name: String) {
+        synchronized(eventListeners) { eventUsers[name] = (eventUsers[name] ?: 0) + 1 }
+    }
+
+    private fun releaseEventListener(name: String) {
+        val gone = synchronized(eventListeners) {
+            val left = (eventUsers[name] ?: 1) - 1
+            if (left > 0) {
+                eventUsers[name] = left
+                null
+            } else {
+                eventUsers.remove(name)
+                eventListeners.remove(name)
+            }
+        }
+        // Only the connection goes; the type cache and the support state stay for the UI.
+        gone?.client?.close()
+    }
+
+    /** Records a 401 from a listener connection the way tool calls do, then rethrows it. */
+    private suspend fun <T> recordingAuth(name: String, block: suspend () -> T): T {
+        var failure: McpAuthRequiredException
+        try {
+            return block()
+        } catch (e: McpAuthRequiredException) {
+            failure = e
+        }
+        // The token may be revoked or expired without looking so locally: refresh once and retry once.
+        if (forceRefreshToken(name)) {
+            try {
+                return block()
+            } catch (e: McpAuthRequiredException) {
+                failure = e
+            }
+        }
+        recordAuth(name, failure)
+        setEventSupport(name, McpEventSupport("error", "Authorization required."))
+        throw failure
+    }
+
+    /**
+     * Listener connections exist only for global servers that are enabled, the same check
+     * [activeTools] applies to them. Workspace servers need a workspace and its trust record,
+     * which an event automation does not carry, so they offer no events.
+     */
+    private suspend fun listenerFor(name: String): EventListener {
+        val config = _servers.value.firstOrNull { it.name == name && it.enabled }
+            ?: throw EventsUnavailableException("MCP server '$name' is not enabled.")
+        if (config.type == "sse") {
+            setEventSupport(name, McpEventSupport("unsupported", "Legacy SSE servers offer no events."))
+            throw EventsUnavailableException("MCP server '$name' uses the legacy SSE transport, which has no events.")
+        }
+        return lockFor("events:$name").withLock {
+            synchronized(eventListeners) { eventListeners[name] }?.let { existing ->
+                if (existing.config == config && existing.client.isAlive) return@withLock existing
+                synchronized(eventListeners) { eventListeners.remove(name) }
+                existing.client.close()
+            }
+            val cached = eraProbe.cached(config)
+            if (cached == EraVerdict.Legacy) throw legacyEra(name)
+            if (cached is EraVerdict.Modern && !cached.eventsSupported) throw noEvents(name)
+            val client: McpModernClient = if (config.isRemote) {
+                HttpModernClient(config.url ?: throw EventsUnavailableException("MCP server '$name' has no URL."),
+                    config.headers, { authHeaderFor(config.name) }, httpClient)
+            } else {
+                StdioModernClient(config.name) { cwd -> spawnStdio(config, cwd) }.also { it.start(context.filesDir) }
+            }
+            try {
+                when (val verdict = eraProbe.verdict(config) { McpEraProbe.run(client, config.isRemote) }) {
+                    EraVerdict.Legacy -> throw legacyEra(name)
+                    is EraVerdict.Unknown -> {
+                        // A 401 is not a transient failure: callers record it and end the watch.
+                        verdict.auth?.let { throw it }
+                        setEventSupport(name, McpEventSupport("error", verdict.reason))
+                        throw java.io.IOException("Could not tell which MCP version '$name' speaks: ${verdict.reason}")
+                    }
+                    is EraVerdict.Modern -> if (!verdict.eventsSupported) throw noEvents(name)
+                }
+            } catch (e: Throwable) {
+                client.close()
+                throw e
+            }
+            val created = EventListener(config, client)
+            synchronized(eventListeners) { eventListeners[name] = created }
+            setEventSupport(name, McpEventSupport("supported"))
+            created
+        }
+    }
+
+    private fun legacyEra(name: String): EventsUnavailableException {
+        setEventSupport(name, McpEventSupport("unsupported", "The server speaks only the legacy MCP protocol."))
+        return EventsUnavailableException("MCP server '$name' speaks only the legacy MCP protocol, so it offers no events.")
+    }
+
+    private fun noEvents(name: String): EventsUnavailableException {
+        setEventSupport(name, McpEventSupport("unsupported", "The server does not offer the events extension."))
+        return EventsUnavailableException("MCP server '$name' does not offer the events extension.")
+    }
+
+    override suspend fun listEvents(server: String): List<McpEventType> {
+        eventTypeCache[server]?.let { (at, types) ->
+            if (System.currentTimeMillis() - at < EVENT_TYPES_TTL_MS) return types
+        }
+        // A listener opened only for this listing is released afterwards unless a watch uses it.
+        retainEventListener(server)
+        try {
+            return recordingAuth(server) {
+                val client = listenerFor(server).client
+                val all = mutableListOf<McpEventType>()
+                var cursor: String? = null
+                for (page in 0 until MAX_EVENT_PAGES) {
+                    val result = client.request(
+                        McpEvents.METHOD_LIST,
+                        buildJsonObject { cursor?.let { put("cursor", it) } },
+                    )
+                    val (types, next) = decodeEventTypes(result)
+                    all += types
+                    cursor = next ?: break
+                }
+                eventTypeCache[server] = System.currentTimeMillis() to all
+                all
+            }
+        } finally {
+            releaseEventListener(server)
+        }
+    }
+
+    /** The event must be listed with push delivery and without `x-mcp-header` arguments. */
+    private suspend fun requireStreamable(spec: EventWatchSpec) {
+        var type = listEvents(spec.server).firstOrNull { it.name == spec.event }
+        if (type == null) {
+            eventTypeCache.remove(spec.server)
+            type = listEvents(spec.server).firstOrNull { it.name == spec.event }
+        }
+        if (type == null || "push" !in type.delivery) {
+            throw McpRpcException(McpEvents.ERROR_NOT_FOUND, "No push event type ${spec.event} on MCP server ${spec.server}")
+        }
+        if (EventWatchRules.usesHeaderParams(type.inputSchema)) {
+            throw EventsUnavailableException(
+                "Event '${spec.event}' of MCP server '${spec.server}' uses x-mcp-header arguments, which Aether does not support yet.",
+            )
+        }
+    }
+
+    override fun follow(spec: EventWatchSpec, from: EventPosition): kotlinx.coroutines.flow.Flow<EventUpdate> {
+        val opener = object : EventStreamOpener {
+            override suspend fun open(params: kotlinx.serialization.json.JsonObject, onNotification: (EventNotification) -> Unit) {
+                recordingAuth(spec.server) {
+                    val client = listenerFor(spec.server).client
+                    requireStreamable(spec)
+                    client.stream(McpEvents.METHOD_STREAM, params) { method, p ->
+                        decodeEventNotification(method, p)?.let(onNotification)
+                    }
+                }
+            }
+
+            override suspend fun relist() {
+                eventTypeCache.remove(spec.server)
+                listEvents(spec.server)
+            }
+        }
+        // The listener lives as long as a watch collects (reconnects included) and goes with the last one.
+        return McpEventWatcher(spec, opener).follow(from)
+            .onStart { retainEventListener(spec.server) }
+            .onCompletion { releaseEventListener(spec.server) }
+    }
+
     private fun logFile(name: String): File =
         File(context.cacheDir, "mcp/${McpNames.sanitizeComponent(name)}.log")
             .apply { parentFile?.mkdirs() }
 
     private fun String.shellQuoted(): String = "'" + replace("'", "'\\''") + "'"
 }
+
+private const val EVENT_TYPES_TTL_MS = 10L * 60 * 1000
+private const val MAX_EVENT_PAGES = 100
+
+/** Whether a server offers MCP Events. [state] is supported | unsupported | error. */
+data class McpEventSupport(val state: String, val message: String? = null)

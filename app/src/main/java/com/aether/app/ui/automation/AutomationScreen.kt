@@ -49,6 +49,15 @@ import com.aether.app.automation.AutomationHistoryEntry
 import com.aether.app.automation.AutomationSchedule
 import com.aether.app.automation.AutomationStatus
 import com.aether.app.automation.AutomationTask
+import com.aether.app.automation.ActionType
+import com.aether.app.automation.AutomationLifecycle
+import com.aether.app.automation.AutomationSpec
+import com.aether.app.automation.FireOutcome
+import com.aether.app.automation.SourceKind
+import com.aether.app.automation.TriggerType
+import com.aether.app.automation.effectiveAction
+import com.aether.app.automation.effectiveLifecycle
+import com.aether.app.automation.effectiveTrigger
 import com.aether.app.core.Role
 import com.aether.app.data.AppSettings
 import com.aether.app.llm.effectiveApiKey
@@ -95,6 +104,8 @@ fun AutomationScreen(
     var editingId by rememberSaveable { mutableStateOf<String?>(null) }
     val editing = allTasks.firstOrNull { it.id == editingId }
     var showEditor by rememberSaveable { mutableStateOf(false) }
+    var reviewId by rememberSaveable { mutableStateOf<String?>(null) }
+    val reviewing = allTasks.firstOrNull { it.id == reviewId }
     var advancedEditor by rememberSaveable { mutableStateOf(false) }
     var githubPresetProject by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showHistory by rememberSaveable { mutableStateOf(false) }
@@ -107,9 +118,26 @@ fun AutomationScreen(
         }
     }
 
-    fun act(action: () -> Unit) {
-        runCatching(action).onFailure { error = it.message ?: uiContext.getString(R.string.ui_something_went_wrong) }
+    val actScope = androidx.compose.runtime.rememberCoroutineScope()
+    // Engine calls touch storage and the scheduler: run them off the main thread and show a failure instead of crashing.
+    var busy by remember { mutableStateOf(false) }
+    fun act(onDone: () -> Unit = {}, exclusive: Boolean = false, action: () -> Unit) {
+        if (exclusive && busy) return
+        if (exclusive) busy = true
+        actScope.launch {
+            try {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { action() }
+                onDone()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = e.message ?: uiContext.getString(R.string.ui_something_went_wrong)
+            } finally {
+                if (exclusive) busy = false
+            }
+        }
     }
+    val pluginProblems by container.pluginAutomations.problems.collectAsStateWithLifecycle()
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
@@ -134,7 +162,7 @@ fun AutomationScreen(
                     projectName = project?.name,
                     taskCount = tasks.size,
                     scheduledCount = tasks.count {
-                        it.enabled && it.schedule != AutomationSchedule.MANUAL
+                        it.enabled && it.effectiveTrigger.type != TriggerType.MANUAL
                     },
                     runCount = history.size,
                     onCreate = {
@@ -194,6 +222,22 @@ fun AutomationScreen(
                 }
             }
 
+            if (!showHistory && pluginProblems.isNotEmpty()) {
+                item(key = "plugin-problems") {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(uiContext.getString(R.string.automation_section_plugin_problems), style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold)
+                        pluginProblems.entries.sortedBy { it.key }.forEach { (key, reason) ->
+                            val parts = key.split(':', limit = 4)
+                            val projectName = parts.getOrNull(1)?.let { id -> projects.firstOrNull { it.id == id }?.name }
+                            val label = if (parts.size == 4) listOfNotNull(projectName, parts[2], parts[3].takeIf { it != "*" }).joinToString(" · ") else key
+                            Text("$label: $reason", style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+            }
+
             if (showHistory) {
                 if (history.isEmpty()) {
                     item { AutomationEmptyHistory() }
@@ -219,13 +263,31 @@ fun AutomationScreen(
                         )
                     }
                 } else {
-                    items(tasks, key = { it.id }) { task ->
+                    val pendingTasks = tasks.filter { it.effectiveLifecycle == AutomationLifecycle.PENDING_APPROVAL }
+                    if (pendingTasks.isNotEmpty()) {
+                        item(key = "pending-header") {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(uiContext.getString(R.string.automation_section_pending), style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold)
+                                Text(uiContext.getString(R.string.automation_pending_hint), style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        items(pendingTasks, key = { "pending-${it.id}" }) { task ->
+                            PendingApprovalCard(task, onReview = { reviewId = task.id })
+                        }
+                    }
+                    items(tasks.filter { it.effectiveLifecycle != AutomationLifecycle.PENDING_APPROVAL }, key = { it.id }) { task ->
                         AutomationTaskCard(
                             task = task.copy(projectName = projects.firstOrNull { it.id == task.projectId }?.name ?: task.projectName),
                             onRun = { act { manager.runNow(task.id) } },
                             onEdit = {
-                                editingId = task.id
-                                showEditor = true
+                                // Code, shell and plugin automations are reviewed, not edited as a message.
+                                if (task.effectiveAction.type != ActionType.PROMPT || task.source?.kind == SourceKind.PLUGIN) reviewId = task.id
+                                else {
+                                    editingId = task.id
+                                    showEditor = true
+                                }
                             },
                             onStop = { act { manager.cancel(task.id) } },
                             onDelete = { act { manager.delete(task.id) } },
@@ -247,7 +309,7 @@ fun AutomationScreen(
         val task = requireNotNull(editing)
         com.aether.app.ui.github.GitHubPushPresetDialog(container, task.projectId, task.projectName,
             task = task, onDismiss = { showEditor = false })
-    } else if (showEditor && (editing?.let { it.schedule != AutomationSchedule.MANUAL } ?: !advancedEditor)) {
+    } else if (showEditor && (editing?.let { it.effectiveTrigger.type != TriggerType.MANUAL } ?: !advancedEditor)) {
         ScheduleMessageSheet(container, editing, onDismiss = { showEditor = false }, defaultProjectId = projectId ?: project?.id)
     } else if (showEditor) {
         AutomationEditorDialog(
@@ -255,14 +317,14 @@ fun AutomationScreen(
             task = editing,
             projectName = editing?.projectName ?: project?.name.orEmpty(),
             onDismiss = { showEditor = false },
+            busy = busy,
             onDelete = editing?.let { task ->
                 {
-                    act { manager.delete(task.id) }
-                    showEditor = false
+                    act(onDone = { showEditor = false }, exclusive = true) { manager.delete(task.id) }
                 }
             },
             onSave = { title, prompt, checkCommand, schedule, scheduledAt, hour, minute, providerId, model ->
-                act {
+                act(onDone = { showEditor = false }, exclusive = true) {
                     val base = editing ?: AutomationTask(
                         title = title,
                         prompt = prompt,
@@ -283,11 +345,56 @@ fun AutomationScreen(
                             enabled = true,
                         ),
                     )
-                    showEditor = false
                 }
             },
         )
     }
+    reviewing?.let { AutomationApprovalSheet(container, it, onDismiss = { reviewId = null }) }
+}
+
+@Composable
+@OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+private fun PendingApprovalCard(task: AutomationTask, onReview: () -> Unit) {
+    val uiContext = androidx.compose.ui.platform.LocalContext.current
+    ElevatedCard(
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.elevatedCardColors(containerColor = MaterialTheme.colorScheme.tertiaryContainer),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(task.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, maxLines = 2,
+                overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onTertiaryContainer)
+            automationSourceLabel(task)?.let {
+                Text(it, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onTertiaryContainer)
+            }
+            androidx.compose.foundation.layout.FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                InfoPill(Icons.Outlined.Schedule, AutomationSpec.describe(task.effectiveTrigger, ZoneId.systemDefault()))
+                InfoPill(Icons.Outlined.AutoMode, automationActionLabel(task.effectiveAction.type))
+            }
+            Button(onClick = onReview, modifier = Modifier.fillMaxWidth()) { Text(uiContext.getString(R.string.automation_review)) }
+        }
+    }
+}
+
+@Composable
+private fun automationSourceLabel(task: AutomationTask): String? {
+    val uiContext = androidx.compose.ui.platform.LocalContext.current
+    val source = task.source ?: return null
+    return when (source.kind) {
+        SourceKind.PLUGIN -> uiContext.getString(R.string.automation_source_plugin, source.plugin.orEmpty())
+        SourceKind.AGENT -> uiContext.getString(R.string.automation_source_agent)
+        SourceKind.USER -> null
+    }
+}
+
+@Composable
+private fun automationActionLabel(type: ActionType): String {
+    val uiContext = androidx.compose.ui.platform.LocalContext.current
+    return uiContext.getString(when (type) {
+        ActionType.PROMPT -> R.string.automation_chip_prompt
+        ActionType.CODE -> R.string.automation_chip_code
+        ActionType.SHELL -> R.string.automation_chip_shell
+    })
 }
 
 @Composable
@@ -566,13 +673,32 @@ private fun AutomationTaskCard(
                 })
                 InfoPill(
                     icon = Icons.Outlined.Schedule,
-                    text = when (task.schedule) {
+                    text = if (task.trigger != null) AutomationSpec.describe(task.effectiveTrigger, ZoneId.systemDefault()) else when (task.schedule) {
                         AutomationSchedule.MANUAL -> uiContext.getString(R.string.ui_manual)
                         AutomationSchedule.ONCE -> uiContext.getString(R.string.ui_one_time)
                         AutomationSchedule.HOURLY -> uiContext.getString(R.string.ui_every_hour)
                         AutomationSchedule.DAILY -> "%02d:%02d daily".format(task.hour, task.minute)
                     },
                 )
+                if (task.effectiveAction.type != ActionType.PROMPT) InfoPill(Icons.Outlined.AutoMode, automationActionLabel(task.effectiveAction.type))
+                val lifecycle = task.effectiveLifecycle
+                if (lifecycle != AutomationLifecycle.ACTIVE) InfoPill(Icons.Outlined.StopCircle, uiContext.getString(when (lifecycle) {
+                    AutomationLifecycle.ACTIVE -> R.string.automation_lifecycle_active
+                    AutomationLifecycle.PAUSED -> R.string.automation_lifecycle_paused
+                    AutomationLifecycle.DONE -> R.string.automation_lifecycle_done
+                    AutomationLifecycle.PENDING_APPROVAL -> R.string.automation_lifecycle_pending
+                }))
+                task.lastOutcome?.let { outcome ->
+                    InfoPill(Icons.Outlined.History, uiContext.getString(when (outcome) {
+                        FireOutcome.FIRED -> R.string.automation_outcome_fired
+                        FireOutcome.LATE -> R.string.automation_outcome_late
+                        FireOutcome.SKIPPED -> R.string.automation_outcome_skipped
+                        FireOutcome.DISABLED -> R.string.automation_outcome_disabled
+                        FireOutcome.FAILED -> R.string.automation_outcome_failed
+                        FireOutcome.EXPIRED -> R.string.automation_outcome_expired
+                    }))
+                }
+                automationSourceLabel(task)?.let { InfoPill(Icons.Outlined.Tune, it) }
                 if (task.enabled && task.nextRunAt != null) {
                     InfoPill(
                         icon = Icons.Outlined.CheckCircle,
@@ -627,7 +753,7 @@ private fun AutomationTaskCard(
                     Text(uiContext.getString(R.string.settings_action_edit))
                 }
             }
-            if (task.schedule != AutomationSchedule.MANUAL && task.lastStatus != AutomationStatus.CANCELLED) {
+            if (task.effectiveTrigger.type != TriggerType.MANUAL && task.lastStatus != AutomationStatus.CANCELLED) {
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(onClick = onToggle, modifier = Modifier.weight(1f)) { Text(if (task.enabled) uiContext.getString(R.string.ui_pause) else uiContext.getString(R.string.ui_resume)) }
                     TextButton(onClick = { confirmCancel = true }, modifier = Modifier.weight(1f)) { Text(uiContext.getString(R.string.settings_action_cancel)) }
@@ -875,6 +1001,7 @@ private fun AutomationEditorDialog(
     task: AutomationTask?,
     projectName: String,
     onDismiss: () -> Unit,
+    busy: Boolean,
     onDelete: (() -> Unit)?,
     onSave: (String, String, String, AutomationSchedule, Long?, Int, Int, String?, String?) -> Unit,
 ) {
@@ -1072,12 +1199,13 @@ private fun AutomationEditorDialog(
                     onDelete?.let {
                         TextButton(
                             onClick = it,
+                            enabled = !busy,
                             colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                         ) { Text(uiContext.getString(R.string.settings_action_delete)) }
                     }
                     Spacer(Modifier.weight(1f))
                     Button(
-                        enabled = canSave,
+                        enabled = canSave && !busy,
                         onClick = {
                             val draft = aiDraft
                             if (mode == AutomationEditorMode.ASK_AI && draft != null) {

@@ -99,6 +99,7 @@ internal class AppPluginsTool(
         line("MCP servers (run programs)", c.servers)
         line("Hooks", c.hooks)
         line("Command hooks (run shell commands)", c.commandHooks)
+        line("Automations (stay off until the user approves each one)", c.automations)
         line("Language servers", c.languageServers)
         line("Runtimes it installs", c.runtimes)
         line("Settings the user fills in", c.settings)

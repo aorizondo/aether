@@ -221,6 +221,10 @@ data class AppSettings(
     val showTodoList: Boolean = true,
     /** Off removes the task tool and every subagent control, so nothing can start a subagent. */
     val subagentsEnabled: Boolean = true,
+    /** Off keeps MCP and plugin tools in the model's tool list instead of behind the `execute` tool. */
+    val codeModeEnabled: Boolean = true,
+    /** Keeps MCP event watches alive while the app is in the background (foreground service). */
+    val eventListenerServiceEnabled: Boolean = false,
     /** Lets the agent show a card with buttons to Android's storage access pages. Never grants anything itself. */
     val storageAccessCards: Boolean = true,
     /** Seconds a stream may stay silent before the run pauses with a stall error. */
@@ -463,6 +467,8 @@ class SettingsRepository(private val context: Context) {
         val AUTO_CONTINUE_QUESTIONS = booleanPreferencesKey("auto_continue_questions")
         val SHOW_TODO_LIST = booleanPreferencesKey("show_todo_list")
         val SUBAGENTS_ENABLED = booleanPreferencesKey("subagents_enabled")
+        val CODE_MODE_ENABLED = booleanPreferencesKey("code_mode_enabled")
+        val EVENT_LISTENER_SERVICE_ENABLED = booleanPreferencesKey("event_listener_service_enabled")
         val STORAGE_ACCESS_CARDS = booleanPreferencesKey("storage_access_cards")
         val STREAM_STALL_TIMEOUT_SECONDS = intPreferencesKey("stream_stall_timeout_seconds")
         val STREAM_FILE_WRITES_AS_TEXT = booleanPreferencesKey("stream_file_writes_as_text")
@@ -628,6 +634,8 @@ class SettingsRepository(private val context: Context) {
             autoContinueQuestions = prefs[Keys.AUTO_CONTINUE_QUESTIONS] ?: true,
             showTodoList = prefs[Keys.SHOW_TODO_LIST] ?: true,
             subagentsEnabled = prefs[Keys.SUBAGENTS_ENABLED] ?: true,
+            codeModeEnabled = prefs[Keys.CODE_MODE_ENABLED] ?: true,
+            eventListenerServiceEnabled = prefs[Keys.EVENT_LISTENER_SERVICE_ENABLED] ?: false,
             storageAccessCards = prefs[Keys.STORAGE_ACCESS_CARDS] ?: true,
             streamStallTimeoutSeconds = prefs[Keys.STREAM_STALL_TIMEOUT_SECONDS]
                 ?: com.aether.app.agent.StreamRetrier.DEFAULT_STALL_TIMEOUT_SECONDS,
@@ -748,6 +756,8 @@ class SettingsRepository(private val context: Context) {
             p[Keys.AUTO_CONTINUE_QUESTIONS] = s.autoContinueQuestions
             p[Keys.SHOW_TODO_LIST] = s.showTodoList
             p[Keys.SUBAGENTS_ENABLED] = s.subagentsEnabled
+            p[Keys.CODE_MODE_ENABLED] = s.codeModeEnabled
+            p[Keys.EVENT_LISTENER_SERVICE_ENABLED] = s.eventListenerServiceEnabled
             p[Keys.STORAGE_ACCESS_CARDS] = s.storageAccessCards
             p[Keys.STREAM_STALL_TIMEOUT_SECONDS] = s.streamStallTimeoutSeconds
             p[Keys.STREAM_FILE_WRITES_AS_TEXT] = s.streamFileWritesAsText
@@ -862,6 +872,14 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setSubagentsEnabled(enabled: Boolean) {
         context.settingsStore.edit { it[Keys.SUBAGENTS_ENABLED] = enabled }
+    }
+
+    suspend fun setCodeModeEnabled(enabled: Boolean) {
+        context.settingsStore.edit { it[Keys.CODE_MODE_ENABLED] = enabled }
+    }
+
+    suspend fun setEventListenerServiceEnabled(enabled: Boolean) {
+        context.settingsStore.edit { it[Keys.EVENT_LISTENER_SERVICE_ENABLED] = enabled }
     }
 
     suspend fun setAutoContinueQuestions(enabled: Boolean) {

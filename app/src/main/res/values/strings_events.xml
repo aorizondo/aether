@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="event_listener_channel">MCP event listener</string>
+    <string name="event_listener_title">Aether · MCP events</string>
+    <string name="event_listener_listening">Listening for MCP events: %1$d</string>
+    <string name="event_listener_stop">Stop</string>
+</resources>

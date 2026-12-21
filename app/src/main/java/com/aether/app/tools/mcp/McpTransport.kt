@@ -4,17 +4,25 @@ import com.aether.app.tools.ToolFailure
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.BufferedWriter
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /** The MCP server demands OAuth (HTTP 401 + challenge) and no valid token was available. */
@@ -127,12 +135,20 @@ internal class StreamableHttpTransport(
 ) : McpTransport {
 
     override val incoming = Channel<String>(Channel.UNLIMITED)
-    private val json = Json { ignoreUnknownKeys = true }
     private val mediaJson = "application/json".toMediaTypeOrNull()
     @Volatile private var sessionId: String? = null
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val activeCalls: MutableSet<okhttp3.Call> = ConcurrentHashMap.newKeySet()
+
     override suspend fun start(cwd: File) {}
 
+    /**
+     * Returns once the HTTP exchange has started (status and headers checked,
+     * session id captured). The response body is read on the transport's own
+     * scope so a long-lived SSE response never blocks later sends; failures
+     * while reading it are reported as a JSON-RPC error for the request id.
+     */
     override suspend fun send(message: String) = withContext(Dispatchers.IO) {
         val request = Request.Builder()
             .url(url)
@@ -145,35 +161,98 @@ internal class StreamableHttpTransport(
                 staticHeaders.forEach { (k, v) -> header(k, v) }
             }
             .build()
-        try {
-            client.newCall(request).execute().use { resp ->
-                if (resp.code == 401) {
-                    throw McpAuthRequiredException(
-                        McpProtocol.resourceMetadataFromChallenge(resp.header("WWW-Authenticate")),
-                        "The MCP server requires authorization (HTTP 401).",
-                    )
-                }
-                if (!resp.isSuccessful) {
-                    throw ToolFailure("MCP endpoint returned HTTP ${resp.code} ${resp.message}".trim())
-                }
-                resp.header("Mcp-Session-Id")?.let { sessionId = it }
-                val body = resp.body?.string().orEmpty()
-                if (body.isBlank()) return@use // 202 Accepted for notifications
-                if (resp.header("Content-Type").orEmpty().contains("text/event-stream")) {
-                    sseEvents(body).forEach { incoming.send(it.second) }
-                } else {
-                    incoming.send(body.trim())
-                }
-            }
+        val call = client.newCall(request)
+        val resp = try {
+            call.execute()
         } catch (e: java.io.IOException) {
             throw ToolFailure("MCP endpoint unreachable: ${e.message ?: e.javaClass.simpleName}")
+        }
+        try {
+            if (resp.code == 401) {
+                throw McpAuthRequiredException(
+                    McpProtocol.resourceMetadataFromChallenge(resp.header("WWW-Authenticate")),
+                    "The MCP server requires authorization (HTTP 401).",
+                )
+            }
+            if (!resp.isSuccessful) {
+                throw ToolFailure("MCP endpoint returned HTTP ${resp.code} ${resp.message}".trim())
+            }
+            resp.header("Mcp-Session-Id")?.let { sessionId = it }
+        } catch (e: Exception) {
+            resp.close()
+            throw e
+        }
+        val requestId = requestIdOf(message)
+        val isSse = resp.header("Content-Type").orEmpty().contains("text/event-stream")
+        activeCalls += call
+        try {
+            // A launch on a cancelled scope never runs its body, so nothing else would close resp.
+            val job = scope.launch { readBody(resp, call, isSse, requestId) }
+            job.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    activeCalls -= call
+                    resp.close()
+                }
+            }
+        } catch (e: Exception) {
+            activeCalls -= call
+            resp.close()
+            throw e
+        }
+        Unit
+    }
+
+    private fun readBody(resp: okhttp3.Response, call: okhttp3.Call, isSse: Boolean, requestId: JsonElement?) {
+        try {
+            resp.use { r ->
+                val source = r.body?.source() ?: return
+                if (isSse) {
+                    SseReader.read(source) { ev -> if (ev.data.isNotBlank()) incoming.trySend(ev.data) }
+                } else {
+                    val body = source.readUtf8()
+                    if (body.isNotBlank()) incoming.trySend(body.trim()) // 202 has no body
+                }
+            }
+        } catch (e: Throwable) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            // Any failure (I/O, oversized event, parser bug) fails the request instead of crashing the process.
+            if (requestId != null && !call.isCanceled()) {
+                incoming.trySend(
+                    buildJsonObject {
+                        put("jsonrpc", "2.0")
+                        put("id", requestId)
+                        putJsonObject("error") {
+                            put("code", -32000)
+                            put(
+                                "message",
+                                "MCP endpoint unreachable: ${e.message ?: e.javaClass.simpleName}",
+                            )
+                        }
+                    }.toString(),
+                )
+            }
+        } finally {
+            activeCalls -= call
         }
     }
 
     override fun close() {
+        activeCalls.forEach { runCatching { it.cancel() } }
+        scope.cancel()
         incoming.close()
     }
 }
+
+private val requestIdJson = Json { ignoreUnknownKeys = true }
+
+/**
+ * The id of a message we send that expects an answer: only messages with a `method` count, so
+ * a response we send (for example a ping reply carrying the server's id) never yields an id.
+ */
+internal fun requestIdOf(message: String): JsonElement? = runCatching {
+    val obj = requestIdJson.parseToJsonElement(message).jsonObject
+    if (obj["method"] == null) null else obj["id"]?.takeIf { it !is JsonNull }
+}.getOrNull()
 
 // ---------------------------------------------------------------------------
 // HTTP+SSE (the deprecated 2024-11-05 transport, still widely served)
@@ -228,29 +307,13 @@ internal class SseLegacyTransport(
         scope.launch {
             try {
                 response.body?.source()?.use { source ->
-                    var event: String? = null
-                    val data = StringBuilder()
-                    while (true) {
-                        val line = source.readUtf8Line() ?: break
-                        when {
-                            line.isEmpty() -> {
-                                val payload = data.toString()
-                                val name = event
-                                event = null
-                                data.setLength(0)
-                                if (payload.isNotEmpty()) {
-                                    if (name == "endpoint") {
-                                        postUrl = resolveUrl(payload.trim())
-                                        endpointReady.complete(Unit)
-                                    } else {
-                                        incoming.send(payload)
-                                    }
-                                }
-                            }
-                            line.startsWith("event:") -> event = line.substring(6).trim()
-                            line.startsWith("data:") -> {
-                                if (data.isNotEmpty()) data.append('\n')
-                                data.append(line.substring(5).trimStart(' '))
+                    SseReader.read(source) { ev ->
+                        if (ev.data.isNotEmpty()) {
+                            if (ev.event?.trim() == "endpoint") {
+                                postUrl = resolveUrl(ev.data.trim())
+                                endpointReady.complete(Unit)
+                            } else {
+                                incoming.trySend(ev.data)
                             }
                         }
                     }
@@ -304,30 +367,6 @@ internal class SseLegacyTransport(
     } catch (_: Exception) {
         ref
     }
-}
-
-/** Parses a complete SSE body into (event, data) pairs, one per blank-line block. */
-internal fun sseEvents(body: String): List<Pair<String?, String>> {
-    val out = mutableListOf<Pair<String?, String>>()
-    var event: String? = null
-    val data = StringBuilder()
-    fun flush() {
-        if (data.isNotEmpty()) out += event to data.toString()
-        event = null
-        data.setLength(0)
-    }
-    body.replace("\r\n", "\n").replace('\r', '\n').split('\n').forEach { line ->
-        when {
-            line.isEmpty() -> flush()
-            line.startsWith("event:") -> event = line.substring(6).trim()
-            line.startsWith("data:") -> {
-                if (data.isNotEmpty()) data.append('\n')
-                data.append(line.substring(5).trimStart(' '))
-            }
-        }
-    }
-    flush()
-    return out
 }
 
 /** Shared OkHttp client for remote MCP transports (tools can be slow: 5 min read). */

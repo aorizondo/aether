@@ -26,8 +26,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aether.app.AppContainer
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import com.aether.app.automation.ActionType
 import com.aether.app.automation.AutomationSchedule
+import com.aether.app.automation.AutomationSpec
 import com.aether.app.automation.AutomationTask
+import com.aether.app.automation.TriggerType
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import com.aether.app.llm.effectiveApiKey
 import com.aether.app.data.AppSettings
 import com.aether.app.ui.chat.components.ModelPickerSheet
@@ -73,9 +80,20 @@ internal fun ScheduleMessageSheet(
     var sessionId by rememberSaveable(initial?.id) { mutableStateOf(initial?.targetSessionId) }
     var providerId by rememberSaveable(initial?.id) { mutableStateOf(initial?.providerId) }
     var model by rememberSaveable(initial?.id) { mutableStateOf(initial?.model) }
-    var schedule by rememberSaveable(initial?.id) { mutableStateOf(initial?.schedule ?: AutomationSchedule.ONCE) }
-    var at by rememberSaveable(initial?.id) { mutableLongStateOf(initial?.scheduledAt ?: initial?.nextRunAt ?: ZonedDateTime.now().plusHours(1).withSecond(0).withNano(0).toInstant().toEpochMilli()) }
+    var schedule by rememberSaveable(initial?.id) { mutableStateOf(if (initial?.trigger?.type == TriggerType.AT) AutomationSchedule.ONCE else initial?.schedule ?: AutomationSchedule.ONCE) }
+    var at by rememberSaveable(initial?.id) { mutableLongStateOf(initial?.scheduledAt ?: initial?.trigger?.takeIf { it.type == TriggerType.AT }?.at ?: initial?.nextRunAt ?: ZonedDateTime.now().plusHours(1).withSecond(0).withNano(0).toInstant().toEpochMilli()) }
     var unmetered by rememberSaveable(initial?.id) { mutableStateOf(initial?.unmeteredOnly ?: preferences.getBoolean("unmetered", false)) }
+    // "" keeps the classic options; "every", "cron" and "event" are trigger based. An event trigger is kept as it is.
+    var repeatKind by rememberSaveable(initial?.id) {
+        mutableStateOf(when (initial?.trigger?.type) {
+            TriggerType.EVERY -> "every"; TriggerType.CRON -> "cron"; TriggerType.EVENT -> "event"; else -> ""
+        })
+    }
+    var everyAmount by rememberSaveable(initial?.id) {
+        mutableStateOf(initial?.trigger?.everyMinutes?.let { if (it % 60 == 0) (it / 60).toString() else it.toString() } ?: "1")
+    }
+    var everyHours by rememberSaveable(initial?.id) { mutableStateOf(initial?.trigger?.everyMinutes?.let { it % 60 == 0 } ?: true) }
+    var cronText by rememberSaveable(initial?.id) { mutableStateOf(initial?.trigger?.cron.orEmpty()) }
     var page by rememberSaveable { mutableStateOf(SchedulePage.DETAILS) }
     var saving by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -101,19 +119,36 @@ internal fun ScheduleMessageSheet(
             }
         }
     }
+    val custom = repeatKind != ""
+    val customResult = when (repeatKind) {
+        "every" -> runCatching {
+            AutomationSpec.parseTrigger(buildJsonObject {
+                put("type", "every"); put("every", "${everyAmount.trim()} ${if (everyHours) "hours" else "minutes"}")
+            }, System.currentTimeMillis(), zone)
+        }
+        "cron" -> runCatching { AutomationSpec.parseTrigger(buildJsonObject { put("type", "cron"); put("cron", cronText.trim()) }, System.currentTimeMillis(), zone) }
+        "event" -> initial?.trigger?.let { Result.success(it) }
+        else -> null
+    }
+    val customTrigger = customResult?.getOrNull()
     val valid = prompt.isNotBlank() && project != null && provider != null && !model.isNullOrBlank() &&
         (sessionId == null || session != null && session.projectId == projectId) &&
-        (schedule != AutomationSchedule.ONCE || at > System.currentTimeMillis())
+        (custom || schedule != AutomationSchedule.ONCE || at > System.currentTimeMillis()) &&
+        (!custom || customTrigger != null)
     fun save() {
         if (saving || !valid) return
         saving = true; error = null
         scope.launch {
             try {
-                val task = (initial ?: AutomationTask(title = prompt.trim().lineSequence().first().take(64),
-                    prompt = prompt.trim(), projectId = requireNotNull(projectId), projectName = requireNotNull(project).name)).copy(
+                val base = initial ?: AutomationTask(title = prompt.trim().lineSequence().first().take(64),
+                    prompt = prompt.trim(), projectId = requireNotNull(projectId), projectName = requireNotNull(project).name)
+                val task = base.copy(
                     prompt = prompt.trim(), projectId = requireNotNull(projectId), projectName = requireNotNull(project).name,
-                    targetSessionId = sessionId, providerId = providerId, model = model, schedule = schedule,
-                    scheduledAt = if (schedule == AutomationSchedule.ONCE) at else null, hour = date.hour, minute = date.minute,
+                    targetSessionId = sessionId, providerId = providerId, model = model,
+                    schedule = if (custom) AutomationSchedule.MANUAL else schedule,
+                    scheduledAt = if (!custom && schedule == AutomationSchedule.ONCE) at else null, hour = date.hour, minute = date.minute,
+                    trigger = if (custom) customTrigger else null,
+                    action = base.action?.let { if (it.type == ActionType.PROMPT) it.copy(prompt = prompt.trim()) else it },
                     unmeteredOnly = unmetered, enabled = initial?.enabled ?: true)
                 withContext(Dispatchers.IO) { container.automation.save(task) }
                 preferences.edit().putBoolean("unmetered", unmetered).apply()
@@ -186,24 +221,55 @@ internal fun ScheduleMessageSheet(
                         item {
                             Surface(color = MaterialTheme.colorScheme.surfaceContainerLow, shape = MaterialTheme.shapes.large) {
                                 Column {
-                                    if (schedule == AutomationSchedule.ONCE) ScheduleRow(Icons.Outlined.CalendarToday, uiContext.getString(R.string.ui_date), DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(at))) {
+                                    if (!custom && schedule == AutomationSchedule.ONCE) ScheduleRow(Icons.Outlined.CalendarToday, uiContext.getString(R.string.ui_date), DateFormat.getDateInstance(DateFormat.MEDIUM).format(Date(at))) {
                                         focus.clearFocus(); keyboard?.hide(); showDatePicker = true
                                     }
-                                    if (schedule == AutomationSchedule.ONCE || schedule == AutomationSchedule.DAILY)
+                                    if (!custom && (schedule == AutomationSchedule.ONCE || schedule == AutomationSchedule.DAILY))
                                     ScheduleRow(Icons.Outlined.Schedule, uiContext.getString(R.string.ui_time), DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(at))) {
                                         focus.clearFocus(); keyboard?.hide(); showTimePicker = true
                                     }
                                     var expanded by remember { mutableStateOf(false) }
                                     Box {
-                                        ScheduleRow(Icons.Outlined.Repeat, uiContext.getString(R.string.ui_repeat), schedule.scheduleLabel()) { expanded = true }
+                                        ScheduleRow(Icons.Outlined.Repeat, uiContext.getString(R.string.ui_repeat), when (repeatKind) {
+                                            "every" -> uiContext.getString(R.string.automation_repeat_every)
+                                            "cron" -> uiContext.getString(R.string.automation_repeat_cron)
+                                            "event" -> customTrigger?.let { AutomationSpec.describe(it, zone) }.orEmpty()
+                                            else -> schedule.scheduleLabel()
+                                        }) { expanded = true }
                                         DropdownMenu(expanded, { expanded = false }) {
                                             AutomationSchedule.entries.forEach { option ->
-                                                DropdownMenuItem(text = { Text(option.scheduleLabel()) }, onClick = { schedule = option; expanded = false })
+                                                DropdownMenuItem(text = { Text(option.scheduleLabel()) }, onClick = { repeatKind = ""; schedule = option; expanded = false })
                                             }
+                                            DropdownMenuItem(text = { Text(uiContext.getString(R.string.automation_repeat_every)) },
+                                                onClick = { repeatKind = "every"; expanded = false })
+                                            DropdownMenuItem(text = { Text(uiContext.getString(R.string.automation_repeat_cron)) },
+                                                onClick = { repeatKind = "cron"; expanded = false })
                                         }
                                     }
                                 }
                             }
+                        }
+                        if (repeatKind == "every") item {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                OutlinedTextField(everyAmount, { everyAmount = it.filter(Char::isDigit).take(5) },
+                                    label = { Text(uiContext.getString(R.string.automation_every_amount)) },
+                                    modifier = Modifier.weight(1f), singleLine = true, enabled = !saving,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), shape = MaterialTheme.shapes.medium)
+                                FilterChip(!everyHours, { everyHours = false }, label = { Text(uiContext.getString(R.string.automation_every_minutes)) })
+                                FilterChip(everyHours, { everyHours = true }, label = { Text(uiContext.getString(R.string.automation_every_hours)) })
+                            }
+                            Text(customResult?.exceptionOrNull()?.message ?: uiContext.getString(R.string.automation_every_hint),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (customResult?.isFailure == true) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 6.dp))
+                        }
+                        if (repeatKind == "cron") item {
+                            OutlinedTextField(cronText, { cronText = it }, label = { Text(uiContext.getString(R.string.automation_cron_label)) },
+                                modifier = Modifier.fillMaxWidth(), singleLine = true, enabled = !saving, shape = MaterialTheme.shapes.medium)
+                            Text(customResult?.exceptionOrNull()?.message ?: uiContext.getString(R.string.automation_cron_hint),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (customResult?.isFailure == true && cronText.isNotBlank()) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 6.dp))
                         }
                         item {
                             Text(uiContext.getString(R.string.ui_connection), style = MaterialTheme.typography.labelLarge)
@@ -222,11 +288,11 @@ internal fun ScheduleMessageSheet(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 6.dp))
                         }
                         item {
-                            Text(if (schedule == AutomationSchedule.MANUAL) uiContext.getString(R.string.ui_saved_for_you_to_run_from_automations)
+                            Text(if (!custom && schedule == AutomationSchedule.MANUAL) uiContext.getString(R.string.ui_saved_for_you_to_run_from_automations)
                                 else uiContext.getString(R.string.ui_runs_at_or_after_this_time_when),
                                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        if (schedule == AutomationSchedule.ONCE && at <= System.currentTimeMillis()) item {
+                        if (!custom && schedule == AutomationSchedule.ONCE && at <= System.currentTimeMillis()) item {
                             Text(uiContext.getString(R.string.ui_choose_a_future_date_and_time), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                         }
                         error?.let { item { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) } }
@@ -260,7 +326,7 @@ internal fun ScheduleMessageSheet(
                     Button(onClick = ::save, enabled = valid && !saving,
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp).heightIn(min = 48.dp)) {
                         if (saving) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                        else Text(if (existing) uiContext.getString(R.string.settings_root_browser_save_confirm) else if (schedule == AutomationSchedule.MANUAL) uiContext.getString(R.string.ui_save_task) else uiContext.getString(R.string.ui_schedule))
+                        else Text(if (existing) uiContext.getString(R.string.settings_root_browser_save_confirm) else if (!custom && schedule == AutomationSchedule.MANUAL) uiContext.getString(R.string.ui_save_task) else uiContext.getString(R.string.ui_schedule))
                     }
                 } else Spacer(Modifier.height(16.dp))
             }

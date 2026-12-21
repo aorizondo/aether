@@ -360,7 +360,7 @@ class AgentService : Service() {
                 PendingPrompt.Kind.APPROVAL -> {
                     // Keep the live card to the two answers the chip promises;
                     // "Always allow" stays on the in-shade alert notification.
-                    builder.addAction(compatButton(ACTION_APPROVE, getString(R.string.ui_approve), prompt.sessionId))
+                    if (!reviewInApp(prompt.sessionId)) builder.addAction(compatButton(ACTION_APPROVE, getString(R.string.ui_approve), prompt.sessionId))
                     builder.addAction(compatButton(ACTION_DENY, getString(R.string.ui_deny), prompt.sessionId))
                 }
                 PendingPrompt.Kind.ENVIRONMENT -> {
@@ -428,6 +428,11 @@ class AgentService : Service() {
         shownAlertTags = tags
     }
 
+    /** True when the pending approval of [sessionId] can only be reviewed in full inside the app. */
+    private fun reviewInApp(sessionId: String): Boolean =
+        (applicationContext as? AetherApp)?.container?.runManager?.live(sessionId)?.value?.pendingApproval
+            ?.let { com.aether.app.agent.NotificationActionReceiver.needsAppReview(it) } == true
+
     private fun buildActionNeeded(p: PendingPrompt): Notification {
         val body = buildString {
             append(p.headline)
@@ -451,8 +456,12 @@ class AgentService : Service() {
         when (p.kind) {
             PendingPrompt.Kind.APPROVAL -> {
                 builder.addAction(button(ACTION_DENY, getString(R.string.ui_deny), p.sessionId))
-                builder.addAction(button(ACTION_APPROVE, getString(R.string.ui_approve), p.sessionId))
-                builder.addAction(button(ACTION_APPROVE_ALWAYS, getString(R.string.ui_always_allow), p.sessionId))
+                if (reviewInApp(p.sessionId)) {
+                    builder.setContentText("${p.sessionTitle}: ${getString(R.string.automation_review_in_app)}")
+                } else {
+                    builder.addAction(button(ACTION_APPROVE, getString(R.string.ui_approve), p.sessionId))
+                    builder.addAction(button(ACTION_APPROVE_ALWAYS, getString(R.string.ui_always_allow), p.sessionId))
+                }
             }
 
             PendingPrompt.Kind.ENVIRONMENT -> {
