@@ -82,6 +82,23 @@ class PendingWakeMergeTest {
         assertNull(WakeText.remainder(current, delivered))
     }
 
+    @Test fun `blocks being delivered do not count toward the limit of a new merge`() {
+        var queued = WakeText.mergePending(null, "p", block(1), 1)
+        queued = WakeText.mergePending(queued, "p", block(2), 2)
+        queued = WakeText.mergePending(queued, "p", block(3), 3)
+        val flying = queued.copy(inFlight = 3)
+        val current = WakeText.mergePending(flying, "p", block(4), 4)
+        assertFalse(current.dropped)
+        assertEquals(listOf(block(4)), WakeText.remainder(current, flying)!!.blocks)
+        assertEquals(0, WakeText.remainder(current, flying)!!.inFlight)
+    }
+
+    @Test fun `in flight blocks inside an old composed prompt are counted from prompt plus blocks`() {
+        val old = PendingWake(block(1) + "\n\n" + block(2), 1, blocks = listOf(block(3)), inFlight = 3)
+        assertFalse(WakeText.mergePending(old, "p", block(4), 4).dropped)
+        assertTrue(WakeText.mergePending(old.copy(inFlight = 0), "p", block(4), 4).dropped)
+    }
+
     @Test fun `a manual wake keeps its mark`() {
         val manual = WakeText.mergePending(null, "p", null, 1, manual = true)
         assertTrue(manual.manual)

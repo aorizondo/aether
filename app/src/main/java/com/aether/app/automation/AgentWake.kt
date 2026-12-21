@@ -94,7 +94,7 @@ internal object WakeText {
         if (eventBlock in base.blocks || base.prompt.contains(eventBlock)) return base
         val text = pendingText(base)
         val extra = "\n\n".length + utf8Size(eventBlock)
-        if (countBlocks(base.prompt) + base.blocks.size >= PENDING_MAX_BLOCKS || utf8Size(text) + extra > PENDING_MAX_BYTES) {
+        if (countBlocks(base.prompt) + base.blocks.size - base.inFlight.coerceAtLeast(0) >= PENDING_MAX_BLOCKS || utf8Size(text) + extra > PENDING_MAX_BYTES) {
             if (base.dropped || utf8Size(text) + 2 + utf8Size(DROPPED_NOTE) > PENDING_MAX_BYTES) return base
             return base.copy(dropped = true)
         }
@@ -115,7 +115,7 @@ internal object WakeText {
         val dropped = current.dropped && !delivered.dropped
         // Only the drop flag left means no event data: a wake would carry the prompt alone and could repeat an earlier event.
         if (blocks.isEmpty()) return null
-        return current.copy(blocks = blocks, dropped = dropped, attempts = 0)
+        return current.copy(blocks = blocks, dropped = dropped, attempts = 0, inFlight = 0)
     }
 
     fun backoffMs(attempts: Int): Long = minOf(BACKOFF_START_MS shl attempts.coerceIn(0, 10), BACKOFF_MAX_MS)
@@ -301,16 +301,19 @@ internal class AgentWake(
             recordHistory(repository, updated ?: task, pending.firstAt, now, AutomationStatus.IDLE, message, null)
             return AutomationOutcome.DONE
         }
-        val result = deliver(WakeRequest(id, WakeText.pendingText(pending), "wake-${pending.firstAt}"), retry = true)
+        // From here on the queued blocks are being delivered: events arriving meanwhile count toward a fresh limit.
+        val flying = pending.copy(inFlight = WakeText.countBlocks(pending.prompt) + pending.blocks.size)
+        repository.updateTask(id) { it.copy(pendingWake = it.pendingWake?.copy(inFlight = flying.inFlight)) }
+        val result = deliver(WakeRequest(id, WakeText.pendingText(flying), "wake-${pending.firstAt}"), retry = true)
         when (result.status) {
             WakeStatus.BUSY -> {
-                val updated = repository.updateTask(id) { it.copy(pendingWake = it.pendingWake?.copy(attempts = it.pendingWake.attempts + 1)) }
+                val updated = repository.updateTask(id) { it.copy(pendingWake = it.pendingWake?.copy(attempts = it.pendingWake.attempts + 1, inFlight = 0)) }
                 // Replacing from inside this worker ends it; the new work carries the next explicit delay.
                 updated?.pendingWake?.let { scheduleWake(updated, it.attempts, ExistingWorkPolicy.REPLACE) }
                 return AutomationOutcome.DONE
             }
             WakeStatus.STARTED -> {
-                val updated = clearPending(id, pending) { it.copy(lastRunAt = now, lastOutcome = FireOutcome.FIRED,
+                val updated = clearPending(id, flying) { it.copy(lastRunAt = now, lastOutcome = FireOutcome.FIRED,
                     lastStatus = AutomationStatus.COMPLETED, lastMessage = "Agent started after waiting for it to be free",
                     lastSessionId = result.sessionId ?: it.lastSessionId) }
                 recordHistory(repository, updated ?: task, now, now, AutomationStatus.COMPLETED, "Agent started after waiting", result.sessionId)
@@ -318,7 +321,7 @@ internal class AgentWake(
             }
             WakeStatus.BLOCKED, WakeStatus.FAILED -> {
                 val blockedStatus = if (result.status == WakeStatus.BLOCKED) AutomationStatus.BLOCKED else AutomationStatus.FAILED
-                val updated = clearPending(id, pending) { it.copy(lastOutcome = FireOutcome.FAILED,
+                val updated = clearPending(id, flying) { it.copy(lastOutcome = FireOutcome.FAILED,
                     failures = it.failures + 1, lastStatus = blockedStatus, lastMessage = result.message) }
                 recordHistory(repository, updated ?: task, now, now, blockedStatus, result.message, null)
                 rearmIfPending(updated)

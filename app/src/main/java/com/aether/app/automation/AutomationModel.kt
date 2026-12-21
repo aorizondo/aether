@@ -66,6 +66,7 @@ data class PendingWake(
     val blocks: List<String> = emptyList(),      // fenced event blocks merged while the agent was busy
     val dropped: Boolean = false,                // more events arrived than fit and were dropped
     val manual: Boolean = false,                 // queued by a manual run, so it is delivered even when paused
+    val inFlight: Int = 0,                       // event blocks (prompt plus blocks) being delivered now; they no longer count toward the limit
 )
 
 val AutomationTask.effectiveTrigger: AutomationTrigger
