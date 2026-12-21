@@ -37,7 +37,7 @@ object McpEvents {
     const val ERROR_HEADER_MISMATCH = -32020
 }
 
-/** A decoded `notifications/events/*` message. [subscriptionId] is the events/stream request id. */
+/** A decoded `notifications/events/` message. [subscriptionId] is the events/stream request id. */
 sealed interface EventNotification {
     val subscriptionId: String?
 
