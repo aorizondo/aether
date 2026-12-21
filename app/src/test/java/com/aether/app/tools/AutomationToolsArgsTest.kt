@@ -105,14 +105,39 @@ class AutomationToolsArgsTest {
         assertTrue(tool.approvalPreview(buildJsonObject { put("prompt", "x") }).startsWith("Invalid automation"))
     }
 
-    @Test fun `long code is cut in the preview at two kilobytes`() {
-        val long = "// " + "a".repeat(5000) + "\nreturn null;"
-        val preview = tool.approvalPreview(buildJsonObject {
-            put("trigger", buildJsonObject { put("type", "manual") })
-            put("action", buildJsonObject { put("type", "code"); put("code", long) })
-        })
-        assertTrue(preview.contains("first 2048 characters"))
-        assertTrue(preview.length < 2600)
+    private fun action(vararg fields: Pair<String, kotlinx.serialization.json.JsonElement>) = buildJsonObject {
+        put("trigger", buildJsonObject { put("type", "manual") })
+        put("action", JsonObject(fields.toMap()))
+    }
+
+    private fun text(value: String) = kotlinx.serialization.json.JsonPrimitive(value)
+
+    @Test fun `the preview shows the complete command, wake prompt, code and args`() {
+        val command = "echo " + "x".repeat(MAX_COMMAND_CHARS - 10)
+        val wake = "w".repeat(MAX_PROMPT_CHARS)
+        val shell = tool.approvalPreview(action("type" to text("shell"), "command" to text(command), "prompt" to text(wake)))
+        assertTrue(shell.contains(command))
+        assertTrue(shell.contains(wake))
+
+        val code = "// " + "a".repeat(MAX_CODE_CHARS - 40) + "\nreturn input.args;"
+        val args = buildJsonObject { put("secretTarget", "https://example.test/hook") }
+        val preview = tool.approvalPreview(action("type" to text("code"), "code" to text(code), "args" to args))
+        assertTrue(preview.contains(code))
+        assertTrue(preview.contains("secretTarget"))
+        assertTrue(preview.contains("https://example.test/hook"))
+
+        val prompt = "p".repeat(MAX_PROMPT_CHARS)
+        assertTrue(tool.approvalPreview(action("type" to text("prompt"), "prompt" to text(prompt))).contains(prompt))
+    }
+
+    @Test fun `input too long to review is refused instead of cut`() {
+        assertTrue(failure(action("type" to text("shell"), "command" to text("x".repeat(MAX_COMMAND_CHARS + 1)))).contains("command"))
+        assertTrue(failure(action("type" to text("code"), "code" to text("// " + "a".repeat(MAX_CODE_CHARS) + "\nreturn 1;"))).contains("code"))
+        val bigArgs = buildJsonObject { put("k", "v".repeat(MAX_ARGS_CHARS)) }
+        assertTrue(failure(action("type" to text("code"), "code" to text("return 1;"), "args" to bigArgs)).contains("arguments"))
+        assertTrue(failure(action("type" to text("prompt"), "prompt" to text("p".repeat(MAX_PROMPT_CHARS + 1)))).contains("prompt"))
+        assertTrue(failure(action("type" to text("shell"), "command" to text("true"), "prompt" to text("p".repeat(MAX_PROMPT_CHARS + 1)))).contains("prompt"))
+        assertTrue(tool.approvalPreview(action("type" to text("shell"), "command" to text("x".repeat(MAX_COMMAND_CHARS + 1)))).startsWith("Invalid automation"))
     }
 
     @Test fun `mcp event listing reports that events are unavailable by default`() {

@@ -73,7 +73,14 @@ private fun freeObject(description: String): JsonObject = buildJsonObject {
     put("description", description)
 }
 
-private const val PREVIEW_CODE_BYTES = 2048
+internal const val MAX_COMMAND_CHARS = 4 * 1024
+internal const val MAX_CODE_CHARS = 16 * 1024
+internal const val MAX_ARGS_CHARS = 4 * 1024
+internal const val MAX_PROMPT_CHARS = 8 * 1024
+
+private fun limit(what: String, text: String?, max: Int) {
+    if (text != null && text.length > max) throw ToolFailure("$what is too long (${text.length} characters, at most $max). Shorten it or move the work into a plugin.")
+}
 
 /**
  * Lets the Code agent schedule a message into the current chat. Every call is
@@ -132,16 +139,16 @@ class AutomationCreateTool(private val host: AutomationToolHost) : Tool {
             task.expiresAt?.let { append("Expires: ").append(describeTime(it)).append('\n') }
             task.timeoutMs?.let { append("Timeout: ").append(it / 1000).append(" s\n") }
             append('\n')
+            // Everything that will run is shown in full; draft() rejects input too long to review.
             when (action.type) {
-                ActionType.PROMPT -> append(action.prompt.orEmpty().take(600))
+                ActionType.PROMPT -> append(action.prompt.orEmpty())
                 ActionType.SHELL -> {
-                    append("Command: ").append(action.command.orEmpty().take(600))
-                    action.prompt?.let { append("\nThen wakes the agent with: ").append(it.take(300)) }
+                    append("Command: ").append(action.command.orEmpty())
+                    action.prompt?.let { append("\nThen wakes the agent with: ").append(it) }
                 }
                 ActionType.CODE -> {
-                    val code = action.code.orEmpty()
-                    append("Code").append(if (code.length > PREVIEW_CODE_BYTES) " (first $PREVIEW_CODE_BYTES characters)" else "").append(":\n")
-                    append(code.take(PREVIEW_CODE_BYTES))
+                    append("Code:\n").append(action.code.orEmpty())
+                    append("\n\nArguments (input.args): ").append(action.args?.toString() ?: "none")
                     append("\n\nTools it may call: ")
                     append(if (action.tools.isEmpty()) "none" else action.tools.joinToString(", "))
                 }
@@ -180,6 +187,13 @@ class AutomationCreateTool(private val host: AutomationToolHost) : Tool {
         }
         val prompt = action?.prompt ?: args.str("prompt")
         if (action == null && prompt == null) throw ToolFailure("prompt is required")
+        limit("The prompt", prompt, MAX_PROMPT_CHARS)
+        limit("The prompt", args.str("prompt"), MAX_PROMPT_CHARS)
+        action?.let {
+            limit("The shell command", it.command, MAX_COMMAND_CHARS)
+            limit("The code", it.code, MAX_CODE_CHARS)
+            limit("The code arguments", it.args?.toString(), MAX_ARGS_CHARS)
+        }
 
         var trigger: AutomationTrigger? = null
         var schedule = AutomationSchedule.MANUAL

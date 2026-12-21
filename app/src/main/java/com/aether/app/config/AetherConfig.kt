@@ -402,7 +402,7 @@ class AetherConfigLoader(
                     ConfigCommandHook(event, body, hook["matcher"]?.string().orEmpty(),
                         hook["timeout"]?.json?.jsonPrimitive?.intOrNull?.coerceIn(1, 3600) ?: if (type == "command") 60 else 30, source, type)
                 }
-                // Automations only validate here; code files are read when the user approves them.
+                // Code files of plugin automations are read and scanned here, at load time, so a bad one is reported as a plugin problem.
                 val automations = runCatching {
                     com.aether.app.plugins.PluginManifest.automations(java.io.File(folder ?: "/nonexistent"), manifest["automations"]?.json)
                 }.getOrElse { stagedWarnings += "Plugin $name: ${it.message}"; emptyList() }

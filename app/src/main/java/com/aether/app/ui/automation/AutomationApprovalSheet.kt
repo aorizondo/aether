@@ -34,6 +34,7 @@ import com.aether.app.AppContainer
 import com.aether.app.R
 import com.aether.app.agent.PermissionMode
 import com.aether.app.automation.ActionType
+import com.aether.app.automation.AutomationFingerprint
 import com.aether.app.automation.AutomationLifecycle
 import com.aether.app.automation.AutomationSpec
 import com.aether.app.automation.AutomationTask
@@ -81,19 +82,23 @@ internal fun AutomationApprovalSheet(container: AppContainer, task: AutomationTa
     val project = projects.firstOrNull { it.id == projectId }
     val projectName = project?.name ?: task.projectName
     val modelReady = !providerId.isNullOrBlank() && !model.isNullOrBlank()
-    val canApprove = pending && !busy && projectId.isNotBlank() && (!global || modelReady)
+    // Only an action that wakes the agent needs a model; code and a shell command without a wake prompt never do.
+    val needsModel = action.type == ActionType.PROMPT || (action.type == ActionType.SHELL && !action.prompt.isNullOrBlank())
+    val canApprove = pending && !busy && projectId.isNotBlank() && (!needsModel || modelReady)
+    // What is on screen. The approval only applies if the stored automation still matches it.
+    val shownFingerprint = remember(task) { AutomationFingerprint.of(task) }
 
     fun approve() {
         busy = true; error = null
         scope.launch {
             try {
                 val result = withContext(Dispatchers.IO) {
-                    container.automation.approve(task.id) {
+                    container.automation.approve(task.id, expectedFingerprint = shownFingerprint) {
                         it.copy(permissionMode = mode.ifBlank { null }, projectId = projectId,
                             projectName = project?.name ?: it.projectName, providerId = providerId, model = model)
                     }
                 }
-                if (result == null) error = uiContext.getString(R.string.automation_approval_gone) else onDismiss()
+                if (result == null) error = uiContext.getString(R.string.automation_approval_changed) else onDismiss()
             } catch (e: Exception) {
                 error = e.message ?: uiContext.getString(R.string.ui_something_went_wrong)
             } finally { busy = false }
@@ -143,6 +148,8 @@ internal fun AutomationApprovalSheet(container: AppContainer, task: AutomationTa
                     ActionType.CODE -> {
                         Text(uiContext.getString(R.string.automation_action_code), style = MaterialTheme.typography.labelMedium)
                         CodeBox(action.code.orEmpty())
+                        Text(uiContext.getString(R.string.automation_approval_args), style = MaterialTheme.typography.labelMedium)
+                        CodeBox(action.args?.toString() ?: uiContext.getString(R.string.automation_approval_no_args))
                         Text(uiContext.getString(R.string.automation_approval_tools), style = MaterialTheme.typography.labelMedium)
                         Text(if (action.tools.isEmpty()) uiContext.getString(R.string.automation_approval_no_tools) else action.tools.joinToString("\n"),
                             style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
@@ -173,7 +180,7 @@ internal fun AutomationApprovalSheet(container: AppContainer, task: AutomationTa
                 } else Text(projectName, style = MaterialTheme.typography.bodyMedium)
             }
             Field(uiContext.getString(R.string.automation_approval_model)) {
-                if (global && pending) {
+                if (needsModel && pending) {
                     androidx.compose.foundation.layout.Box {
                         OutlinedButton(onClick = { modelMenu = true }) {
                             Text(model ?: uiContext.getString(R.string.settings_provider_choose_model_title))

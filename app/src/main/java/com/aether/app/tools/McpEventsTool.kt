@@ -26,6 +26,10 @@ class McpEventsTool(private val host: AutomationToolHost) : Tool {
             return ToolResult(false, e.message ?: "Could not list events for $server")
         } catch (e: IllegalStateException) {
             return ToolResult(false, e.message ?: "Could not list events for $server")
+        } catch (e: java.io.IOException) {
+            return ToolResult(false, e.message ?: "Could not reach $server")
+        } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+            return ToolResult(false, "Listing events for $server timed out")
         }
         if (events.isEmpty()) return ToolResult(true, "Server $server offers no events.")
         val text = events.joinToString("\n\n") { event ->

@@ -86,6 +86,30 @@ class PluginAutomationSyncTest {
         assertEquals(stored.approval, next.approval)
     }
 
+    @Test fun `a stored task whose updated definition fails to build is stopped, not left running`() {
+        val stored = approved(build(def("a")))
+        val other = approved(build(def("b")))
+        val broken = PluginAutomationSync.planBroken(listOf(stored, other), setOf("plugin:global:lint:a"))
+        assertEquals(listOf(stored.id), broken.map { it.id })
+        val alreadyStopped = stored.copy(lifecycle = AutomationLifecycle.PAUSED, enabled = false, approval = null)
+        assertTrue(PluginAutomationSync.planBroken(listOf(alreadyStopped), setOf("plugin:global:lint:a")).isEmpty())
+    }
+
+    @Test fun `keys of a plugin that could not be read are kept so they are not pruned`() {
+        val a = approved(build(def("a")))
+        val b = approved(build(def("b"), scope = "p1"))
+        val kept = PluginAutomationSync.keysKept(listOf(a, b), "lint", null)
+        assertEquals(setOf("plugin:global:lint:a"), kept)
+        assertTrue(PluginAutomationSync.planPrune(listOf(a, b), kept + "plugin:p1:lint:b").isEmpty())
+        assertEquals(setOf("plugin:p1:lint:b"), PluginAutomationSync.keysKept(listOf(a, b), "lint", null, anyProjectScope = true))
+        assertEquals(listOf(a.id), PluginAutomationSync.planPrune(listOf(a, b), setOf("plugin:p1:lint:b")))
+    }
+
+    @Test fun `a key is split into plugin and automation id`() {
+        assertEquals("lint" to "a", PluginAutomationSync.describeKey("plugin:global:lint:a"))
+        assertEquals("lint" to "*", PluginAutomationSync.describeKey(PluginAutomationSync.keyOf("p1", "lint", "*")))
+    }
+
     @Test fun `removed definitions are pruned and other automations are left alone`() {
         val keep = approved(build(def("keep")))
         val gone = approved(build(def("gone")))
