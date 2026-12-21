@@ -1,0 +1,113 @@
+package com.aether.app.automation
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.security.MessageDigest
+
+@Serializable
+enum class TriggerType { MANUAL, AT, EVERY, CRON, EVENT }
+
+@Serializable
+data class AutomationTrigger(
+    val type: TriggerType,
+    val at: Long? = null,           // AT: epoch ms
+    val everyMinutes: Int? = null,  // EVERY: >= 15
+    val cron: String? = null,       // CRON: 5 fields
+    val tz: String? = null,         // AT wall clock / CRON zone; null = device zone
+    val server: String? = null,     // EVENT: MCP server name as configured
+    val event: String? = null,      // EVENT: event type name
+    val args: JsonObject? = null,   // EVENT: events/stream arguments
+)
+
+@Serializable
+enum class ActionType { PROMPT, CODE, SHELL }
+
+@Serializable
+data class AutomationAction(
+    val type: ActionType,
+    val prompt: String? = null,     // PROMPT; SHELL: optional wake prompt on exit 0
+    val code: String? = null,       // CODE
+    val args: JsonElement? = null,  // CODE: input.args
+    val command: String? = null,    // SHELL
+    val tools: List<String> = emptyList(), // CODE: tool paths authorized unattended
+)
+
+@Serializable
+enum class AutomationLifecycle { ACTIVE, PAUSED, DONE, PENDING_APPROVAL }
+
+@Serializable
+enum class FireOutcome { FIRED, LATE, SKIPPED, DISABLED, FAILED, EXPIRED }
+
+@Serializable
+enum class SourceKind { USER, AGENT, PLUGIN }
+
+@Serializable
+data class AutomationSource(
+    val kind: SourceKind = SourceKind.USER,
+    val plugin: String? = null,
+    val scope: String? = null,      // null = global, else project id
+    val key: String? = null,        // plugin:<scope|global>:<plugin>:<id>
+)
+
+@Serializable
+data class AutomationApproval(val fingerprint: String, val approvedAt: Long, val summary: String = "")
+
+@Serializable
+data class PendingWake(val prompt: String, val firstAt: Long, val attempts: Int = 0)
+
+val AutomationTask.effectiveTrigger: AutomationTrigger
+    get() = trigger ?: when (schedule) {
+        AutomationSchedule.MANUAL -> AutomationTrigger(TriggerType.MANUAL)
+        AutomationSchedule.ONCE -> AutomationTrigger(TriggerType.AT, at = scheduledAt)
+        AutomationSchedule.HOURLY -> AutomationTrigger(TriggerType.EVERY, everyMinutes = 60)
+        AutomationSchedule.DAILY -> AutomationTrigger(TriggerType.CRON, cron = "$minute $hour * * *")
+    }
+
+val AutomationTask.effectiveAction: AutomationAction
+    get() = action ?: AutomationAction(ActionType.PROMPT, prompt = prompt)
+
+val AutomationTask.effectiveLifecycle: AutomationLifecycle
+    get() = lifecycle ?: if (enabled) AutomationLifecycle.ACTIVE else AutomationLifecycle.PAUSED
+
+/** Strictness order: CONFIRM_ALL > CONFIRM_RISKY > FULL_AUTO > FULL_ACCESS. A null side defers to the other. */
+fun stricterPermissionMode(a: String?, b: String?): String? {
+    if (a == null) return b
+    if (b == null) return a
+    return if (strictness(a) >= strictness(b)) a else b
+}
+
+private fun strictness(mode: String): Int = when (mode) {
+    "CONFIRM_ALL" -> 3
+    "CONFIRM_RISKY" -> 2
+    "FULL_AUTO" -> 1
+    "FULL_ACCESS" -> 0
+    else -> 3 // unknown names are treated as the strictest
+}
+
+object AutomationFingerprint {
+    fun of(task: AutomationTask): String {
+        val canonical = buildJsonObject {
+            put("trigger", canonical(AutomationCodec.json.encodeToJsonElement(AutomationTrigger.serializer(), task.effectiveTrigger)))
+            put("action", canonical(AutomationCodec.json.encodeToJsonElement(AutomationAction.serializer(), task.effectiveAction)))
+            put("projectId", task.projectId)
+            put("targetSessionId", task.targetSessionId)
+            put("permissionMode", task.permissionMode)
+            put("providerId", task.providerId)
+            put("model", task.model)
+        }
+        val digest = MessageDigest.getInstance("SHA-256").digest(canonical.toString().toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    /** Object keys sorted recursively so equal content always serializes identically. */
+    private fun canonical(element: JsonElement): JsonElement = when (element) {
+        is JsonObject -> JsonObject(element.entries.sortedBy { it.key }.associate { it.key to canonical(it.value) })
+        is JsonArray -> JsonArray(element.map { canonical(it) })
+        is JsonPrimitive -> element
+    }
+}

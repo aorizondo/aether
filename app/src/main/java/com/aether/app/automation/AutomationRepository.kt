@@ -6,6 +6,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
 import java.util.UUID
 
 @Serializable
@@ -41,7 +44,56 @@ data class AutomationTask(
     val unmeteredOnly: Boolean = false,
     val activeRun: AutomationRun? = null,
     val lastFinishedOccurrence: String? = null,
+    val trigger: AutomationTrigger? = null,
+    val action: AutomationAction? = null,
+    val lifecycle: AutomationLifecycle? = null,
+    val source: AutomationSource? = null,
+    val approval: AutomationApproval? = null,
+    val state: JsonElement? = null,
+    val runCount: Int = 0,
+    val failures: Int = 0,
+    val expiresAt: Long? = null,
+    val lastOutcome: FireOutcome? = null,
+    val lastOutput: String? = null,
+    val timeoutMs: Long? = null,
+    val permissionMode: String? = null, // a PermissionMode name
+    val pendingWake: PendingWake? = null,
 )
+
+/** Pure JSON encoding of the stored automation data, kept free of Android types for unit tests. */
+internal object AutomationCodec {
+    const val SCHEMA = 2
+
+    val json = Json { ignoreUnknownKeys = true; encodeDefaults = true; coerceInputValues = true }
+
+    class Decoded(val tasks: List<AutomationTask>, val corrupt: List<JsonElement>)
+
+    fun encodeTasks(tasks: List<AutomationTask>): String = json.encodeToString(taskSerializer, tasks)
+
+    /** Decodes element by element; what cannot be decoded is returned in [Decoded.corrupt], never dropped. */
+    fun decodeTasks(raw: String): Decoded {
+        val array = try {
+            json.parseToJsonElement(raw) as? JsonArray
+        } catch (_: Exception) {
+            null
+        } ?: return Decoded(emptyList(), listOf(JsonPrimitive(raw)))
+        val tasks = mutableListOf<AutomationTask>()
+        val corrupt = mutableListOf<JsonElement>()
+        for (element in array) {
+            try {
+                tasks += json.decodeFromJsonElement(AutomationTask.serializer(), element)
+            } catch (_: Exception) {
+                corrupt += element
+            }
+        }
+        return Decoded(tasks, corrupt)
+    }
+
+    fun encodeCorrupt(corrupt: List<JsonElement>): String = json.encodeToString(JsonArray.serializer(), JsonArray(corrupt))
+
+    fun decodeCorrupt(raw: String?): List<JsonElement> =
+        raw?.let { runCatching { json.parseToJsonElement(it) as? JsonArray }.getOrNull() }?.toList().orEmpty()
+}
 
 /** One occurrence survives worker retries without sending its prompt twice. */
 @Serializable
@@ -73,8 +125,7 @@ data class AutomationHistoryEntry(
 
 class AutomationRepository(context: Context) {
     private val prefs = context.getSharedPreferences("automation", Context.MODE_PRIVATE)
-    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-    private val taskSerializer = ListSerializer(AutomationTask.serializer())
+    private val json = AutomationCodec.json
     private val historySerializer = ListSerializer(AutomationHistoryEntry.serializer())
     private val lock = Any()
 
@@ -83,13 +134,17 @@ class AutomationRepository(context: Context) {
     private val _history = MutableStateFlow(loadHistory())
     val history: StateFlow<List<AutomationHistoryEntry>> = _history
 
+    init {
+        if (prefs.getInt("schema", 0) != AutomationCodec.SCHEMA) prefs.edit().putInt("schema", AutomationCodec.SCHEMA).apply()
+    }
+
     fun task(id: String): AutomationTask? = _tasks.value.firstOrNull { it.id == id }
 
     fun save(task: AutomationTask) = synchronized(lock) {
         val next = _tasks.value.toMutableList()
         val index = next.indexOfFirst { it.id == task.id }
         if (index >= 0) next[index] = task else next.add(0, task)
-        check(prefs.edit().putString("tasks", json.encodeToString(taskSerializer, next)).commit()) { "Could not save schedule" }
+        check(prefs.edit().putString("tasks", AutomationCodec.encodeTasks(next)).putInt("schema", AutomationCodec.SCHEMA).commit()) { "Could not save schedule" }
         _tasks.value = next
     }
 
@@ -103,7 +158,7 @@ class AutomationRepository(context: Context) {
     fun delete(id: String) = synchronized(lock) {
         val next = _tasks.value.filterNot { it.id == id }
         _tasks.value = next
-        prefs.edit().putString("tasks", json.encodeToString(taskSerializer, next)).apply()
+        prefs.edit().putString("tasks", AutomationCodec.encodeTasks(next)).apply()
     }
 
     fun addHistory(entry: AutomationHistoryEntry) = synchronized(lock) {
@@ -124,9 +179,17 @@ class AutomationRepository(context: Context) {
         prefs.edit().putString("history", json.encodeToString(historySerializer, next)).apply()
     }
 
-    private fun loadTasks(): List<AutomationTask> = prefs.getString("tasks", null)?.let { raw ->
-        runCatching { json.decodeFromString(taskSerializer, raw) }.getOrNull()
-    }.orEmpty()
+    /** Undecodable elements are kept under `tasks.corrupt`; `tasks` itself is only rewritten by an explicit save. */
+    private fun loadTasks(): List<AutomationTask> {
+        val raw = prefs.getString("tasks", null) ?: return emptyList()
+        val decoded = AutomationCodec.decodeTasks(raw)
+        if (decoded.corrupt.isNotEmpty()) {
+            val kept = AutomationCodec.decodeCorrupt(prefs.getString("tasks.corrupt", null))
+            val merged = kept + decoded.corrupt.filterNot { it in kept }
+            prefs.edit().putString("tasks.corrupt", AutomationCodec.encodeCorrupt(merged)).apply()
+        }
+        return decoded.tasks
+    }
 
     private fun loadHistory(): List<AutomationHistoryEntry> = prefs.getString("history", null)?.let { raw ->
         runCatching { json.decodeFromString(historySerializer, raw) }.getOrNull()
