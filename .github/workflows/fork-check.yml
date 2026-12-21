@@ -16,6 +16,8 @@ on:
       - "**/*.gradle.kts"
       - "gradle.properties"
       - ".github/workflows/fork-check.yml"
+      - ".github/known-failing-tests.txt"
+      - ".github/scripts/compare-test-results.py"
   workflow_dispatch:
 
 permissions:
@@ -42,11 +44,19 @@ jobs:
       - name: Set up Gradle (caching)
         uses: gradle/actions/setup-gradle@v6
 
+      # Upstream main already has failing unit tests (.github/known-failing-tests.txt),
+      # so this step may fail; the next step decides from the JUnit reports.
       - name: Compile Kotlin and run unit tests without native code
+        id: tests
+        continue-on-error: true
         run: ./gradlew :app:testDebugUnitTest -PphoneNoNative --build-cache --parallel --continue --stacktrace
 
+      - name: Fail on compile errors or new test failures
+        if: always()
+        run: python3 .github/scripts/compare-test-results.py
+
       - name: Upload test report (on failure)
-        if: failure()
+        if: failure() || steps.tests.outcome == 'failure'
         uses: actions/upload-artifact@v7
         with:
           name: fork-check-unit-test-report
