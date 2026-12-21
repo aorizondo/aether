@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_code_mode_title">Code Mode for MCP and plugin tools</string>
+    <string name="settings_event_listener_title">Keep event listeners running in the background</string>
+</resources>

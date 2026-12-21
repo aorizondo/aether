@@ -940,6 +940,8 @@ class AgentEngine(
         .let { if (conversation.personalizationEnabled) it else it.without(recallToolNames) }
         .let { if (conversation.isChat && !imageCapable) it.without(setOf("view_chat_image", "zoom_chat_image")) else it }
         .let { if (conversation.isChat && remindersEnabled()) it else it.without(com.aether.app.tools.ReminderTools.names) }
+        // Offered only in rounds where Code Mode is active (see roundRequest); the session lives as long as this run.
+        .withExtra(listOf(com.aether.app.codemode.ExecuteTool(com.aether.app.codemode.CodeModeSession())))
 
     /** Background subagent results join the conversation between model requests, persisted before acknowledging. */
     private suspend fun deliverSubagentResults(
@@ -996,14 +998,22 @@ class AgentEngine(
         roundsWithoutTodoUpdate: Int,
         fileBlocksDeclined: Boolean,
     ): RoundRequest {
-        val roundRegistry = settingsTools((if (conversation.isChat && !visionAvailable)
+        val codeExecute = runRegistry.get(com.aether.app.codemode.ExecuteTool.NAME) as? com.aether.app.codemode.ExecuteTool
+        val baseRegistry = settingsTools((if (conversation.isChat && !visionAvailable)
             runRegistry.without(setOf("view_chat_image", "zoom_chat_image")) else runRegistry)
+            .without(setOf(com.aether.app.codemode.ExecuteTool.NAME))
             .filter { !runContext.denies(it) && com.aether.app.config.ConfigToolPolicy.permission(projectConfig, it, effectiveMode) != "deny" }, settings)
-        val searchConfiguration = (roundRegistry.get("web_search") as? com.aether.app.tools.WebSearchTool)?.configurationNote()
-        val tools = if (!agentContextEnabled) emptyList() else roundRegistry.schemas(
+        val searchConfiguration = (baseRegistry.get("web_search") as? com.aether.app.tools.WebSearchTool)?.configurationNote()
+        val allTools = if (!agentContextEnabled) emptyList() else baseRegistry.schemas(
             readOnlyOnly = mode == AgentMode.PLAN,
             context = ToolContext(execWorkspace, sandboxOff, sessionId, configuration = projectConfig, skills = runContext.skills),
         )
+        // Code Mode moves MCP, language-server and reference tools behind `execute`; null keeps every tool direct.
+        val codeSplit = if (!agentContextEnabled) null else codeExecute?.session?.plan(settings.codeModeEnabled, allTools) { baseRegistry.get(it)?.isReadOnly == true }
+        val codeTool = if (codeSplit == null) null else codeExecute
+        val roundRegistry = if (codeTool == null) baseRegistry else baseRegistry.withExtra(listOf(codeTool))
+        val tools = (codeSplit?.direct ?: allTools) +
+            listOfNotNull(codeTool?.let { com.aether.app.llm.ToolSchema(it.name, it.description, it.parametersSchema) })
         val environment = if (agentContextEnabled)
             runtimeEnvironment(workspace, sessionId, mode, effectiveMode, tools, conversation.isChat) +
                 modelIdentity(config, options.modelCatalogs) +
@@ -1027,6 +1037,7 @@ class AgentEngine(
             (bufferKey in settings.bufferedToolCallModels || TextFileWrites.buffersToolCalls(config.baseUrl)) &&
             tools.any { it.name == "write_file" }
         if (textWrites) requestSystemPrompt += TextFileWrites.prompt()
+        if (codeSplit != null) requestSystemPrompt += com.aether.app.codemode.CodeModeCatalog.promptText(codeSplit.entries)
         return RoundRequest(roundRegistry, tools, requestSystemPrompt, bufferKey, textWrites)
     }
 
@@ -1581,6 +1592,56 @@ class AgentEngine(
     private fun ToolResult.redacted(): ToolResult =
         copy(output = com.aether.app.tools.SecretRedactor.redact(output))
 
+    /**
+     * Runs an `execute` call. Nested tool calls get ids like callId~1 and use [executeWithPermission] with an
+     * emitter that drops ToolMessageCommitted, so the provider still sees exactly one tool message for the
+     * execute call while approvals and notices reach the UI.
+     */
+    private suspend fun runCodeMode(
+        tool: com.aether.app.codemode.ExecuteTool,
+        call: ToolCallData,
+        mode: PermissionMode,
+        sessionAllowedTools: MutableSet<String>,
+        workspace: WorkspaceFs,
+        sessionId: String,
+        turnId: String,
+        agentMode: AgentMode,
+        requestOptions: RequestOptions,
+        config: ProviderConfig,
+        apiKey: String,
+        registry: com.aether.app.tools.ToolRegistry,
+        resolveSubagentModel: (suspend (String) -> SubagentModelResolution)?,
+        emitEvent: suspend (AgentEvent) -> Unit,
+        subagentRuns: SubagentRuns?,
+    ): ToolResult {
+        val session = tool.session ?: return ToolResult(false, "Code Mode is not active in this run.")
+        val args = runCatching { json.parseToJsonElement(call.argumentsJson).jsonObject }.getOrNull()
+            ?: return ToolResult(false, "Invalid tool arguments.")
+        val nestedEmit: suspend (AgentEvent) -> Unit = { event -> if (event !is AgentEvent.ToolMessageCommitted) emitEvent(event) }
+        return session.execute(args, call.id) { nested ->
+            executeWithPermission(nested, mode, sessionAllowedTools, workspace, sessionId, turnId, agentMode,
+                requestOptions, config, apiKey, registry, resolveSubagentModel, nestedEmit, subagentRuns)
+        }
+    }
+
+    /**
+     * Waits for the user's answer. In an unattended run (automation) it gives up after the run's
+     * approval timeout, completes the request with [onTimeout] so any card closes, and tells the chat.
+     */
+    private suspend fun <T : Any> awaitAnswer(
+        response: CompletableDeferred<T>,
+        onTimeout: T,
+        what: String,
+        emitEvent: suspend (AgentEvent) -> Unit,
+    ): T {
+        val unattended = kotlin.coroutines.coroutineContext[com.aether.app.automation.UnattendedRun] ?: return response.await()
+        kotlinx.coroutines.withTimeoutOrNull(unattended.approvalTimeoutMs) { response.await() }?.let { return it }
+        response.complete(onTimeout)
+        val waited = unattended.approvalTimeoutMs.let { if (it >= 60_000L) "${it / 60_000L} min" else "${it / 1000L} s" }
+        emitEvent(AgentEvent.Notice("Nobody answered $what within $waited in this unattended run, so it was treated as no answer."))
+        return response.await()
+    }
+
     private suspend fun performWithPermission(
         call: ToolCallData,
         mode: PermissionMode,
@@ -1603,6 +1664,9 @@ class AgentEngine(
     ): ToolResult {
         val tool = registry.get(call.name)
             ?: return ToolResult(false, "Unknown tool: ${call.name}")
+        // Code Mode: every nested call goes through executeWithPermission itself, so denies, plan mode and approvals apply there.
+        if (tool is com.aether.app.codemode.ExecuteTool) return runCodeMode(tool, call, mode, sessionAllowedTools, workspace, sessionId, turnId,
+            agentMode, requestOptions, config, apiKey, registry, resolveSubagentModel, emitEvent, subagentRuns)
         val runConfig = kotlin.coroutines.coroutineContext[com.aether.app.config.ConfigRunContext]
         val hooked = runConfig?.hooks != null && runConfig.config.plugins.isNotEmpty()
         if (runConfig?.denies(tool) == true) return ToolResult(false, "${call.name} is disabled by this Code agent's tool rules.")
@@ -1759,7 +1823,8 @@ class AgentEngine(
                 recommended = choices.recommended,
             )
             emitEvent(AgentEvent.QuestionNeeded(request))
-            val answer = request.response.await()
+            val answer = awaitAnswer(request.response, UNATTENDED_NO_ANSWER, "a question", emitEvent)
+            if (answer == UNATTENDED_NO_ANSWER) return ToolResult(true, UNATTENDED_NO_ANSWER)
             return ToolResult(true, if (request.autoAnswered) QuestionAutoContinue.toolResult(answer) else "The user answered: $answer")
         }
 
@@ -1805,7 +1870,7 @@ class AgentEngine(
                 }).messages.forEach { emitEvent(AgentEvent.Notice(it)) }
             }
             emitEvent(AgentEvent.ApprovalNeeded(request))
-            return request.response.await()
+            return awaitAnswer(request.response, false, "the approval for ${call.name}", emitEvent)
         }
         val approved = when {
             hookAsk != null && !isPkgInstall && tool !is com.aether.app.tools.AppSettingsChangeTool &&
@@ -1822,7 +1887,7 @@ class AgentEngine(
                 if (preview == null) true else {
                     val request = ApprovalRequest(call, "Change app settings", preview, "app_settings:${call.id}")
                     emitEvent(AgentEvent.ApprovalNeeded(request))
-                    request.response.await()
+                    awaitAnswer(request.response, false, "the approval for ${call.name}", emitEvent)
                 }
             }
             tool is com.aether.app.tools.AppPluginsTool -> {
@@ -1831,7 +1896,7 @@ class AgentEngine(
                 if (preview == null) true else {
                     val request = ApprovalRequest(call, "Manage plugins", preview, "app_plugins:${call.id}")
                     emitEvent(AgentEvent.ApprovalNeeded(request))
-                    request.response.await()
+                    awaitAnswer(request.response, false, "the approval for ${call.name}", emitEvent)
                 }
             }
             call.name in com.aether.app.tools.ReminderTools.confirmed -> {
@@ -1849,13 +1914,13 @@ class AgentEngine(
                 }
                 val request = ApprovalRequest(call, label, preview, "reminder:${call.id}")
                 emitEvent(AgentEvent.ApprovalNeeded(request))
-                request.response.await()
+                awaitAnswer(request.response, false, "the approval for ${call.name}", emitEvent)
             }
             tool is com.aether.app.tools.AutomationCreateTool -> {
                 // A schedule later runs unattended, so it is confirmed in every mode and never remembered.
                 val request = ApprovalRequest(call, "Schedule a message in this chat", tool.approvalPreview(parsedArgs), "automation:${call.id}")
                 emitEvent(AgentEvent.ApprovalNeeded(request))
-                request.response.await()
+                awaitAnswer(request.response, false, "the approval for ${call.name}", emitEvent)
             }
             call.name == "pkg_install" && mode == PermissionMode.FULL_AUTO &&
                 hookAsk == null && workspace !is com.aether.app.workspace.SshFs -> true
@@ -1868,7 +1933,7 @@ class AgentEngine(
                 }
                 val request = ApprovalRequest(call, route.label?.let { "$it · ${tool.description}" } ?: tool.description, preview, grantKey)
                 emitEvent(AgentEvent.ApprovalNeeded(request))
-                request.response.await()
+                awaitAnswer(request.response, false, "the approval for ${call.name}", emitEvent)
             }
             mode == PermissionMode.FULL_ACCESS -> true
             hookAllow -> true
@@ -1925,7 +1990,7 @@ class AgentEngine(
                 if (risk == com.aether.app.data.env.PhoneCommandRisk.DESTRUCTIVE) "$PHONE_CONTROL_KEY$PHONE_CONTROL_ONCE$sessionId"
                 else "$PHONE_CONTROL_KEY$sessionId")
             emitEvent(AgentEvent.ApprovalNeeded(request))
-            request.response.await()
+            awaitAnswer(request.response, false, "the phone control approval", emitEvent)
         }
         var executed = try {
             if (call.name in setOf("git_push", "git_pull", "github_create_pull_request", "http_request", "shell", "shell_background") &&
@@ -1970,7 +2035,7 @@ class AgentEngine(
                 } else {
                     val request = EnvironmentRequest(call, command.orEmpty(), listOf(hint))
                     emitEvent(AgentEvent.EnvironmentNeeded(request))
-                    if (request.response.await() && linuxEnv.isReady) {
+                    if (awaitAnswer(request.response, false, "the Linux setup request", emitEvent) && linuxEnv.isReady) {
                         "Linux setup completed. The previous command already ran and may have partially changed files; inspect its result before deciding whether to retry."
                     } else {
                         "Linux is not available. Continue with Android-native file tools and available Android commands where possible; do not repeatedly request setup."
@@ -1999,7 +2064,7 @@ class AgentEngine(
                     repair = true, missingTool = missingTool,
                 )
                 emitEvent(AgentEvent.EnvironmentNeeded(request))
-                if (request.response.await()) {
+                if (awaitAnswer(request.response, false, "the Linux repair request", emitEvent)) {
                     // A compound command may have already modified a remote system.
                     if (missingTool == "ssh" || missingTool == "sshpass") {
                         return executed.copy(output = executed.output +
@@ -2205,7 +2270,7 @@ class AgentEngine(
         actionTools: Boolean,
     ): List<com.aether.app.llm.ToolSchema> =
         registry.schemas(readOnlyOnly = !actionTools, context = ctx).filter {
-            it.name != "ask_user" && it.name != "task" && it.name != "remember" && !it.name.startsWith("subagent_")
+            it.name != "ask_user" && it.name != "task" && it.name != "remember" && it.name != "execute" && !it.name.startsWith("subagent_")
         }
 
     /**
@@ -2417,7 +2482,7 @@ class AgentEngine(
                 val tool = registry.get(call.name)
                 val subStartedAt = System.currentTimeMillis()
                 val result = if (tool == null || (!actionTools && !tool.isReadOnly) ||
-                    call.name == "ask_user" || call.name == "task" || call.name.startsWith("subagent_") || !WorkspaceToolRouting.available(tool, ctx)
+                    call.name == "ask_user" || call.name == "task" || call.name == "execute" || call.name.startsWith("subagent_") || !WorkspaceToolRouting.available(tool, ctx)
                 ) {
                     ToolResult(false, "${call.name} is not available to subagents.")
                 } else {
@@ -2915,13 +2980,16 @@ ${if (appSettings.subagentsEnabled) "- For broad exploration whose raw output wo
     }
 
     companion object {
-        private val PARALLEL_READ_EXCLUSIONS = setOf("ask_user", "browser_wait_for", "create_artifact", "subagent_wait", "subagent_stop")
+        private val PARALLEL_READ_EXCLUSIONS = setOf("ask_user", "browser_wait_for", "create_artifact", "subagent_wait", "subagent_stop", "execute")
 
         /** Everything that starts or controls a subagent. The Sub-Agent switch removes all of it. */
         val SUBAGENT_TOOLS = setOf("task", "subagent_status", "subagent_wait", "subagent_stop")
         const val SUBAGENTS_OFF_MESSAGE =
             "Subagents are turned off in Settings, so task cannot run. Do the work yourself with your own tools. " +
                 "Only the user can turn subagents back on."
+        /** What a question returns in an unattended run when nobody answers in time. */
+        const val UNATTENDED_NO_ANSWER =
+            "No user answered within the time limit; continue without the answer or stop and report."
         const val COMPACTION_PREFIX = "[Auto-compacted context: summary of the earlier conversation]"
 
         /** How many times a silent (reasoning-only, no answer) model is asked to answer. */

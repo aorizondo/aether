@@ -85,7 +85,7 @@ data class HookResult(
  */
 class PluginHooks(private val context: Context, private val shell: ((String) -> ProcessBuilder)? = null) {
     private val lock = Mutex()
-    private var sandbox: JavaScriptSandbox? = null
+    private val sandboxes = com.aether.app.codemode.JsSandboxProvider.get(context)
     private val direct = Executor { it.run() }
 
     private suspend fun <T> ListenableFuture<T>.await(): T = suspendCancellableCoroutine { continuation ->
@@ -210,27 +210,11 @@ class PluginHooks(private val context: Context, private val shell: ((String) -> 
     private suspend fun runScripts(active: List<ConfigPlugin>, hook: String, event: JsonObject): HookResult {
         if (active.isEmpty()) return HookResult()
         return lock.withLock {
-            if (!JavaScriptSandbox.isSupported()) return@withLock HookResult(messages = listOf("Plugin JavaScript hooks need a supported Android System WebView. Update WebView."))
             var problem: String? = null
-            suspend fun engine(): JavaScriptSandbox? {
-                sandbox?.let { return it }
-                val created = try { withTimeout(5_000) { JavaScriptSandbox.createConnectedInstanceAsync(context).await() } }
-                    catch (e: TimeoutCancellationException) { problem = "Plugin JavaScript hooks could not start in time."; return null }
-                    catch (e: CancellationException) { throw e }
-                    catch (e: Exception) { problem = "Plugin JavaScript hooks could not start: ${e.message}"; return null }
-                if (!created.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_ISOLATE_TERMINATION) ||
-                    !created.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_ISOLATE_MAX_HEAP_SIZE)) {
-                    runCatching { created.close() }
-                    problem = "Plugin JavaScript hooks need WebView with JavaScript memory limits and termination. Update Android System WebView."
-                    return null
-                }
-                return created.also { sandbox = it }
-            }
             var result = HookResult()
             for (plugin in active) {
-                val engine = engine() ?: break
-                val params = IsolateStartupParameters().apply { setMaxHeapSizeBytes(64 * 1024 * 1024) }
-                val isolate = engine.createIsolate(params)
+                val isolate = try { sandboxes.newIsolate(64L * 1024 * 1024) }
+                    catch (e: com.aether.app.codemode.JsSandboxUnavailableException) { problem = "Plugin JavaScript hooks: ${e.message}"; break }
                 try {
                     val script = """
                         (async function() {
@@ -251,11 +235,11 @@ class PluginHooks(private val context: Context, private val shell: ((String) -> 
                     parsed["deny"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)?.let { result += blocking(hook, plugin, it) }
                     parsed["message"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)?.let { result += HookResult(messages = listOf("Plugin ${plugin.name}: $it")) }
                 } catch (e: CancellationException) {
-                    if (e !is TimeoutCancellationException) { runCatching { engine.close() }; sandbox = null; throw e }
-                    runCatching { engine.close() }; sandbox = null
+                    if (e !is TimeoutCancellationException) { sandboxes.reset(); throw e }
+                    sandboxes.reset()
                     result += HookResult(messages = listOf("Plugin ${plugin.name} timed out in $hook and was skipped."))
                 } catch (e: Exception) {
-                    runCatching { engine.close() }; sandbox = null
+                    sandboxes.reset()
                     // JS error strings may contain arguments or secrets; expose only the plugin and hook.
                     result += HookResult(messages = listOf("Plugin ${plugin.name} failed in $hook. Check its entry and exported hook functions."))
                 } finally { runCatching { isolate.close() } }
