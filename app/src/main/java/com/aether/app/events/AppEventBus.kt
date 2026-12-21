@@ -41,18 +41,25 @@ class AppEventBus(
     val subscribers: kotlinx.coroutines.flow.StateFlow<Int> get() = flow.subscriptionCount
 
     override fun emit(event: AppEvent) {
+        publish(event)
+    }
+
+    /** Publishes [event] like [emit] and returns its [BusEvent.id], or null when it was not published. Never throws. */
+    fun publish(event: AppEvent): String? {
         try {
-            if (event.depth > AppEvents.MAX_DEPTH) return
+            if (event.depth > AppEvents.MAX_DEPTH) return null
             val (data, truncated) = capped(event)
             // One lock for sequence, ring and flow keeps all three in the same order.
-            synchronized(lock) {
+            return synchronized(lock) {
                 val published = BusEvent(epoch, sequence.incrementAndGet(), event.name, clock().toString(), data, truncated)
                 ring.addLast(published)
                 while (ring.size > RING_SIZE) ring.removeFirst()
                 flow.tryEmit(published)
+                published.id
             }
         } catch (_: Exception) {
             // Publishing must never break the emitter.
+            return null
         }
     }
 

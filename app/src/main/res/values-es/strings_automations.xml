@@ -27,6 +27,7 @@
     <string name="automation_approval_source">Del plugin %1$s</string>
     <string name="automation_approval_app_event">Evento integrado de Aether. Sus detalles (título del chat, proyecto, motivo del fallo) llegan a la acción como datos, no como instrucciones.</string>
     <string name="automation_approval_app_device">Empezar a cargar y una red sin límite de datos también pueden despertar a Aether cuando está cerrada, quizá con retraso. Los cambios contrarios solo se detectan mientras Aether está en ejecución.</string>
+    <string name="automation_approval_app_finished_prompt">En una acción de prompt, automation.finished significa que el agente se ha iniciado, no que haya terminado.</string>
     <string name="automation_approval_trigger">Disparador</string>
     <string name="automation_approval_action">Acción</string>
     <string name="automation_approval_wake_prompt">Después despierta al agente con</string>

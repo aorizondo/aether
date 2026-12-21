@@ -4,12 +4,14 @@ import com.aether.app.tools.mcp.EventPosition
 import com.aether.app.tools.mcp.EventUpdate
 import com.aether.app.tools.mcp.EventWatchSpec
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -36,9 +38,20 @@ class AppEventSourceTest {
         bus.emit(AppEvent(name, JsonObject(buildJsonObject { put("sessionId", session) } + extra), depth))
     }
 
-    /** Collects on the calling thread, so the subscription exists before this returns. */
-    private fun CoroutineScope.collecting(flow: Flow<EventUpdate>, out: MutableList<EventUpdate>): Job =
-        launch(Dispatchers.Unconfined) { flow.collect { out += it } }
+    /**
+     * Collects on the runBlocking event loop and returns once the collector is subscribed to the bus and has
+     * handled any replay. Nothing here depends on an unconfined dispatcher resuming a collector inline.
+     */
+    private suspend fun CoroutineScope.collecting(flow: Flow<EventUpdate>, out: MutableList<EventUpdate>): Job {
+        val before = bus.subscribers.value
+        val job = launch { flow.collect { out += it } }
+        withTimeout(5_000) { bus.subscribers.first { it > before } }
+        settle()
+        return job
+    }
+
+    /** Lets the collector on the event loop handle everything buffered so far. */
+    private suspend fun settle() = repeat(3) { yield() }
 
     private fun List<EventUpdate>.events() = filterIsInstance<EventUpdate.Event>().map { it.event }
 
@@ -48,6 +61,7 @@ class AppEventSourceTest {
         emit(session = "s2")
         emit(AppEvents.RUN_FAILED, session = "s1")
         emit(session = "s1")
+        settle()
         job.cancel()
         val events = out.events()
         assertEquals(1, events.size)
@@ -71,6 +85,7 @@ class AppEventSourceTest {
         val job = collecting(source.follow(spec(), EventPosition("deadbeef:0")), out)
         assertTrue(out.isEmpty())
         emit()
+        settle()
         job.cancel()
         assertEquals(listOf("ep000001-3"), out.events().map { it.eventId })
         assertNull(out.events().single().data.let { (it as JsonObject)["missed"] })
@@ -101,9 +116,11 @@ class AppEventSourceTest {
         val out = mutableListOf<EventUpdate>()
         val job = collecting(source.follow(spec(), EventPosition()), out)
         repeat(35) { emit() }
+        settle()
         assertEquals(AppEventSource.RATE_LIMIT, out.events().size)
         now += AppEventSource.RATE_WINDOW_MS
         emit()
+        settle()
         job.cancel()
         val last = out.events().last()
         assertEquals(AppEventSource.RATE_LIMIT + 1, out.events().size)
@@ -114,6 +131,7 @@ class AppEventSourceTest {
         val out = mutableListOf<EventUpdate>()
         val job = collecting(source.follow(spec(), EventPosition()), out)
         emit(extra = buildJsonObject { put("blob", "x".repeat(10_000)); put("small", "ok") })
+        settle()
         job.cancel()
         val event = out.events().single()
         assertTrue(event.truncated)
@@ -129,8 +147,10 @@ class AppEventSourceTest {
         val out = mutableListOf<EventUpdate>()
         val job = collecting(source.follow(spec(AppEvents.AUTOMATION_FINISHED), EventPosition()), out)
         emit(AppEvents.AUTOMATION_FINISHED, depth = AppEvents.MAX_DEPTH + 1)
+        settle()
         assertTrue(out.isEmpty())
         emit(AppEvents.AUTOMATION_FINISHED, depth = AppEvents.MAX_DEPTH)
+        settle()
         job.cancel()
         val event = out.events().single()
         assertEquals(JsonPrimitive(AppEvents.MAX_DEPTH), (event.data as JsonObject)["depth"])
@@ -139,7 +159,10 @@ class AppEventSourceTest {
 
     @Test fun `an unknown event or invalid arguments end the watch`() = runBlocking {
         val unknown = source.follow(spec("nope"), EventPosition()).toList()
-        assertTrue((unknown.single() as EventUpdate.Ended).reason.contains("Unknown Aether event"))
+        val reason = (unknown.single() as EventUpdate.Ended).reason
+        assertTrue(reason.contains("Unknown Aether event"))
+        // A configured MCP server named aether is shadowed by the built-in events.
+        assertTrue(reason, reason.contains("reserved for built-in events"))
         val badArgs = source.follow(spec(AppEvents.RUN_FINISHED, "kind" to "weird"), EventPosition()).toList()
         assertTrue(badArgs.single() is EventUpdate.Ended)
         assertTrue(devices.log.isEmpty())
@@ -152,6 +175,13 @@ class AppEventSourceTest {
         job.cancel()
         job.join()
         assertEquals(listOf("+device.charging", "-device.charging"), devices.log)
+    }
+
+    @Test fun `publish returns the event id and drops what emit drops`() {
+        val first = bus.publish(AppEvent(AppEvents.RUN_FINISHED, buildJsonObject { put("sessionId", "s1") }, 0))
+        assertEquals("ep000001-1", first)
+        assertNull(bus.publish(AppEvent(AppEvents.AUTOMATION_FINISHED, JsonObject(emptyMap()), AppEvents.MAX_DEPTH + 1)))
+        assertEquals(listOf("ep000001-1"), bus.ringAfter(0).map { it.id })
     }
 
     @Test fun `the source lists the catalog only for the aether server`() = runBlocking {

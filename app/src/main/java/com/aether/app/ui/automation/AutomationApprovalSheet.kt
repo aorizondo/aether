@@ -140,6 +140,10 @@ internal fun AutomationApprovalSheet(container: AppContainer, task: AutomationTa
                         Text(uiContext.getString(R.string.automation_approval_app_device), style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
+                    if (trigger.event == com.aether.app.events.AppEvents.AUTOMATION_FINISHED && action.type == ActionType.PROMPT) {
+                        Text(uiContext.getString(R.string.automation_approval_app_finished_prompt), style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                 }
             }
             Field(uiContext.getString(R.string.automation_approval_action)) {

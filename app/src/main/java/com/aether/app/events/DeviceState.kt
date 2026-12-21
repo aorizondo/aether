@@ -20,6 +20,8 @@ enum class DeviceCondition(val key: String, val workName: String, val event: Str
  * - [seed] is the initial baseline of the live monitor and of the scheduler: a baseline of false is stored;
  *   a baseline of true is stored only while the value is unknown, so a pending false to true transition that
  *   the worker has not delivered yet stays deliverable. A baseline never produces an event.
+ * - [reset] stores the value whatever was stored: the first arm of a condition takes the real value, so a stale
+ *   value left by an automation that was deleted cannot turn the next baseline into a transition.
  * - [clear] forgets the value when no automation needs the condition any more, so the next baseline is fresh.
  */
 class DeviceState(private val backing: Backing) {
@@ -43,6 +45,11 @@ class DeviceState(private val backing: Backing) {
         synchronized(LOCK) {
             if (!value || backing.get(condition.key) == null) backing.put(condition.key, value)
         }
+    }
+
+    /** Stores [value] over whatever is known. Never emits. */
+    fun reset(condition: DeviceCondition, value: Boolean) {
+        synchronized(LOCK) { backing.put(condition.key, value) }
     }
 
     fun clear(condition: DeviceCondition) {

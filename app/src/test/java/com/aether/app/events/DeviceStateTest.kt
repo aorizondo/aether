@@ -66,4 +66,15 @@ class DeviceStateTest {
         assertEquals(AppEvents.DEVICE_CHARGING, DeviceCondition.CHARGING.event)
         assertEquals(AppEvents.DEVICE_NETWORK, DeviceCondition.UNMETERED.event)
     }
+
+    @Test fun `reset overwrites a stale value so the first arm takes the real one`() {
+        val state = DeviceState(Memory())
+        state.record(charging, false)
+        state.seed(charging, true)
+        assertEquals(false, state.get(charging))
+        state.reset(charging, true)
+        assertEquals(true, state.get(charging))
+        // Charging already, so a later observation of true is no transition.
+        assertFalse(state.record(charging, true))
+    }
 }

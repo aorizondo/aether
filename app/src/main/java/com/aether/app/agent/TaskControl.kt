@@ -49,6 +49,8 @@ data class TaskRecord(
     val initialPrompt: String = "",
     val initialPromptId: String = "",
     val automationRunId: String? = null,
+    /** The turn an automation started; it stays after [automationRunId] is released, so its subagent continuations emit no run event. */
+    val automationTurnId: String? = null,
     val completed: Boolean = false,
     val images: List<com.aether.app.core.ImageRef> = emptyList(),
     val queue: List<QueuedPrompt> = emptyList(),

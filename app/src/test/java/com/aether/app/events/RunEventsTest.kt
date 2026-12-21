@@ -13,12 +13,12 @@ import org.junit.Test
 class RunEventsTest {
     private fun run(
         completed: Boolean = true, cancelled: Boolean = false, goalPending: Boolean = false,
-        automationRunId: String? = null, reason: String? = null, title: String? = "Chat", promptId: String = "t1-user",
+        automationRunId: String? = null, reason: String? = null, turnId: String? = null, automationTurnId: String? = null, title: String? = "Chat", promptId: String = "t1-user",
         isChat: Boolean = true, projectId: String? = "p1",
     ) = RunEvents.of(
         sessionId = "s1", projectId = projectId, chatTitle = title, isChat = isChat, mode = "ACT", initialPromptId = promptId,
         durationMs = 1500, tokens = 42, completed = completed, cancelled = cancelled, goalPending = goalPending,
-        automationRunId = automationRunId, reason = reason,
+        automationRunId = automationRunId, reason = reason, turnId = turnId, automationTurnId = automationTurnId,
     )
 
     private fun JsonObject.str(key: String) = getValue(key).jsonPrimitive.content
@@ -56,6 +56,26 @@ class RunEventsTest {
     @Test fun `R1 automation runs emit nothing`() {
         assertNull(run(automationRunId = "a1"))
         assertNull(run(completed = false, automationRunId = "a1", reason = "x"))
+    }
+
+    @Test fun `R1 holds for a subagent continuation of an automation turn`() {
+        // The automation released the chat (automationRunId null) but the continuation keeps the turn.
+        assertNull(run(turnId = "t1", automationTurnId = "t1"))
+        assertNull(run(completed = false, turnId = "t1", automationTurnId = "t1", reason = "x"))
+    }
+
+    @Test fun `a later turn of the same chat emits again`() {
+        assertEquals(AppEvents.RUN_FINISHED, run(turnId = "t2", automationTurnId = "t1")!!.name)
+        assertEquals(AppEvents.RUN_FINISHED, run(turnId = "t2", automationTurnId = null)!!.name)
+    }
+
+    @Test fun `a goal that ended builds a finished or failed event`() {
+        // The goal path calls of with goalPending false once the goal is met, blocked or at its limit.
+        assertEquals(AppEvents.RUN_FINISHED, run(goalPending = false, completed = true)!!.name)
+        val failed = run(completed = false, reason = "Goal needs you: x")!!
+        assertEquals(AppEvents.RUN_FAILED, failed.name)
+        assertTrue(failed.data.str("reason").startsWith("Goal needs you"))
+        assertNull(run(completed = true, turnId = "t1", automationTurnId = "t1"))
     }
 
     @Test fun `a pending goal check emits nothing`() {

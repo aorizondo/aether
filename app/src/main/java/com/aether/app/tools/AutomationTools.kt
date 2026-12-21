@@ -336,9 +336,12 @@ class AutomationManageTool(private val host: AutomationToolHost) : Tool {
 
     override suspend fun execute(args: JsonObject, ctx: ToolContext): ToolResult {
         val id = args.str("id") ?: return ToolResult(false, "id is required")
+        val action = args.str("action")?.lowercase()
+        // A manual run would restart the event depth at 1 and let two automations trigger each other without end (R3).
+        if (action == "run_now" && kotlin.coroutines.coroutineContext[com.aether.app.automation.UnattendedRun] != null)
+            return ToolResult(false, "An automation run cannot start another automation with run_now. Ask the user to run it from the Automations screen.")
         val manager = host.manager()
         val task = manager.repository.task(id) ?: return ToolResult(false, "No automation has id $id. Call automation_list.")
-        val action = args.str("action")?.lowercase()
         if (task.effectiveLifecycle == AutomationLifecycle.PENDING_APPROVAL && action != "delete" && action in setOf("pause", "resume", "run_now"))
             return ToolResult(false, "\"${task.title}\" is waiting for the user's approval in the Automations screen. The agent cannot approve, run or change it.")
         return try {

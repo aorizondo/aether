@@ -161,6 +161,20 @@ class AutomationToolsArgsTest {
         assertTrue(tool.approvalPreview(action("type" to text("shell"), "command" to text("x".repeat(MAX_COMMAND_CHARS + 1)))).startsWith("Invalid automation"))
     }
 
+    @Test fun `run_now is refused inside an unattended automation run`() {
+        val manage = AutomationManageTool(AutomationToolHost(target = { null }, manager = { error("not used") }))
+        val root = java.nio.file.Files.createTempDirectory("manage-tool").toFile()
+        try {
+            val ctx = ToolContext(com.aether.app.workspace.FileFs(root))
+            val args = buildJsonObject { put("id", "a1"); put("action", "run_now") }
+            val result = kotlinx.coroutines.runBlocking(com.aether.app.automation.UnattendedRun(1000L)) { manage.execute(args, ctx) }
+            assertEquals(false, result.ok)
+            assertTrue(result.output, result.output.contains("run_now"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     @Test fun `mcp event listing reports that events are unavailable by default`() {
         val host = AutomationToolHost(target = { null }, manager = { error("not used") })
         try {

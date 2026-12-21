@@ -35,7 +35,11 @@ class AppEventSource(
         try {
             AppEventCatalog.validate(spec.event, spec.args)
         } catch (e: IllegalArgumentException) {
-            emit(EventUpdate.Ended(e.message ?: "Invalid Aether event."))
+            val message = e.message ?: "Invalid Aether event."
+            // An MCP server that was configured with this name before the built-in events existed is shadowed by them.
+            val note = if (message.startsWith("Unknown Aether event"))
+                " The name \"${AppEvents.SERVER}\" is reserved for built-in events, so the events of an MCP server with that name are not received. Rename the server to use them." else ""
+            emit(EventUpdate.Ended(message + note))
             return@flow
         }
         val device = spec.event.startsWith("device.")

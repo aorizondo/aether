@@ -486,6 +486,11 @@ class AppContainer(val appContext: Context) {
         appContext, appEvents,
         automation.network.state.map { com.aether.app.events.NetworkState(it.connected, it.unmetered) },
         com.aether.app.events.DeviceState.of(appContext),
+        onEnded = { condition ->
+            // The worker skips its re-check while this monitor runs; the constraint is armed again once the condition ends.
+            if (condition in com.aether.app.events.DeviceConditionPlan.wanted(automation.repository.tasks.value))
+                com.aether.app.events.DeviceConditionScheduler.rearm(appContext, condition)
+        },
     )
     /** Routes the reserved server `aether` to the built-in app events and every other name to MCP. */
     val eventSource = com.aether.app.events.CompositeEventSource(

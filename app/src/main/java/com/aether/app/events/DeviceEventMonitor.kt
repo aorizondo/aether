@@ -91,6 +91,8 @@ class DeviceEventMonitor(
     private val network: Flow<NetworkState>,
     private val state: DeviceState,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    /** Called when a condition was seen ending (false); the worker chain that skipped its re-check is re-armed here. */
+    private val onEnded: (DeviceCondition) -> Unit = {},
 ) : DeviceWatchHost {
     private val lock = Any()
     private val counts = HashMap<String, Int>()
@@ -103,6 +105,9 @@ class DeviceEventMonitor(
             if (next == 1) start(event)?.let { jobs[event] = it }
         }
     }
+
+    /** True while an observer for [event] runs in this process. */
+    fun isActive(event: String): Boolean = synchronized(lock) { (counts[event] ?: 0) > 0 }
 
     override fun release(event: String) {
         synchronized(lock) {
@@ -131,6 +136,7 @@ class DeviceEventMonitor(
             if (!gate.changed(charging)) return@collect
             // A start already published by the worker is not published again; a stop is always ours.
             if (!state.record(DeviceCondition.CHARGING, charging) && charging) return@collect
+            if (!charging) runCatching { onEnded(DeviceCondition.CHARGING) }
             val battery = batteryIntent()
             val plugged = DeviceTransitions.pluggedName(battery?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0)
             val percent = DeviceTransitions.percent(
@@ -151,6 +157,7 @@ class DeviceEventMonitor(
             val unmetered = next.connected && next.unmetered
             // Only the worker's kind of event (unmetered started) can be a duplicate; every other change is ours.
             if (!state.record(DeviceCondition.UNMETERED, unmetered) && unmetered) return@collect
+            if (!unmetered) runCatching { onEnded(DeviceCondition.UNMETERED) }
             emitter.emit(DeviceTransitions.networkEvent(next))
         }
     }

@@ -13,7 +13,7 @@ Branch `feat/app-events`. In-process app events reuse the existing event trigger
 
 ## Decisions
 
-1. **Server name.** `"aether"` is a reserved event server:
+1. **Server name.** `"aether"` is a reserved event server (an MCP server with that name is shadowed; its watches end with a message that says so):
    `{"type":"event","server":"aether","event":"run.finished","args":{...}}`. No new trigger
    type; persisted JSON does not change.
 2. **Routing.** `CompositeEventSource` sends server `aether` to an in-process `AppEventSource`
@@ -54,7 +54,12 @@ No message text, assistant output or tool output goes into `run.*` data; the age
 - `completed` → `run.finished`; `!completed && !cancelled` → `run.failed` with
   `reason = controls.reason ?: live.error` (as ~:773-774). User-cancelled runs emit nothing.
 - Nothing when `record.automationRunId != null` (loop rule) or `goalPending` (same rule as the
-  finish notification).
+  finish notification). Also nothing when the run's `turnId` equals the record's `automationTurnId`
+  (the turn an automation started, kept after `finishScheduledRun` clears `automationRunId`):
+  subagent continuations keep the turn, so they stay inside R1.
+- Goal chats: every goal turn is `goalPending`, so the final event comes from the goal check
+  (`RunManager.emitGoalEnd`): goal MET → `run.finished`; BLOCKED or LIMIT → `run.failed` with the
+  goal's reason. Built through `RunEvents.of`, so R1 (`automationTurnId`) applies.
 - Published in `job.invokeOnCompletion` (~:834-835) right after `jobs.remove`, before the early
   returns, so a wake targeting the same chat is not needlessly BUSY. `appEvents.emit` never
   suspends or throws.
@@ -120,18 +125,27 @@ else, are noticed only while Aether runs.
   `DeviceEventMonitor` and the worker. False is stored and never reported as a transition by
   `record`; the monitor still publishes stops itself. `seed(v)` is a baseline (monitor start,
   scheduler): false is stored, true only while unknown, so a transition the worker has not
-  delivered is not swallowed. A baseline never emits. For the network the stored value is
+  delivered is not swallowed. A baseline never emits. `reset(v)` overwrites: the scheduler uses it
+  when a condition becomes wanted after the process saw it unwanted (`newlyWanted`), so a stale
+  value left by a deleted automation cannot fire a new one at once. The first `apply` of a process
+  keeps `seed`. For the network the stored value is
   `connected && unmetered`.
 - **Worker run.** Reads the real state (`DeviceProbe`), then `record(actual)`. A new transition:
   wait (≤ 30 s) for `EventWatchController.watchesReady` and for as many bus subscribers as app
-  watches, publish through `AppEventBus`, and stay alive (≤ 2 min) until
-  `EventWatchController.delivered` reports that event (sinks returned). The state is recorded
+  watches, publish through `AppEventBus.publish` (returns the event id), and stay alive (≤ 2 min) until
+  `EventWatchController.delivered` has reported that event id once per app watch the event reaches
+  (`DeviceConditionPlan.expectedDeliveries`: same event name, every watch argument equal to the
+  event data). Other events with the same name do not count. The state is recorded
   before publishing, so a kill in between loses that event rather than repeating it.
 - **Follow-up.** Enqueued with `APPEND_OR_REPLACE` under the same unique name, only while the
-  condition is still wanted. Actual true: a work with a 30 min delay and no constraint, which
-  looks again whether the condition ended (false is stored, then constraint-only work).
-  Actual false: constraint-only work. A start and stop that both happen inside one 30 min
-  re-check window while the process is dead is not seen.
+  condition is still wanted (`DeviceConditionPlan.followUp`). Actual true: a work without constraint
+  that looks again whether the condition ended; the delay is 3 h and doubles up to 12 h while it
+  stays true (`recheckMs` input data). None is scheduled while the live monitor runs in this
+  process and the foreground service keeps it alive (`serviceWanted`); the monitor then calls
+  `DeviceConditionScheduler.rearm` (constraint work, KEEP) when it sees the condition end.
+  Actual false: constraint work; after a constraint run that saw false (constraint met but not
+  validated network, VPN) it has a 15 min initial delay so it cannot loop. A start and stop that
+  both happen inside one re-check window while the process is dead is not seen.
 
 ### 1.6 Deferred: `telegram.message.received`
 
@@ -145,9 +159,9 @@ event for a reserved `/auto <text>` command (today "Unknown command"), data
 
 | Rule | Enforced in |
 |---|---|
-| R1. Runs with `automationRunId` emit no `run.*` | `RunEvents.of` returns null |
+| R1. Runs with `automationRunId` (or on the turn that had one, `automationTurnId`) emit no `run.*` | `RunEvents.of` returns null |
 | R2. An automation never receives its own `automation.finished` | `AutomationEventDispatcher` via `AppEvents.excludes` before firing |
-| R3. `run.*`/`device.*` depth 0; a fire caused by an `aether` event of depth d emits `automation.finished` with d+1; other fires (timer, manual, MCP) depth 1; depth > `MAX_DEPTH` never published | `AppEvents.depthOf(input)` in `runNew`; cap in `AppEventBus.emit` |
+| R3. `run.*`/`device.*` depth 0; a fire caused by an `aether` event of depth d emits `automation.finished` with d+1; other fires (timer, manual, MCP) depth 1; an unattended automation run cannot call `automation_manage run_now` (a manual fire would reset the depth); depth > `MAX_DEPTH` never published | `AppEvents.depthOf(input)` in `runNew`; cap in `AppEventBus.publish` (and `emit`); `run_now` refusal in `AutomationManageTool` |
 | R4. Token bucket 30 events / 10 min per watch; extra events dropped and counted as `data.missed` on the next delivered event | `AppEventSource.follow` |
 
 Timer fires A (depth 1) → B (depth 2) → A's next finish would be depth 3 and is dropped. `depthOf`

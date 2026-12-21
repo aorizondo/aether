@@ -28,8 +28,12 @@ import java.util.concurrent.TimeUnit
 
 /** Pure decisions for the WorkManager fallback of the device events (repowiki/81-app-events.md §1.3-1.4). */
 object DeviceConditionPlan {
-    /** How long a worker waits before it looks again while the condition stays true. */
-    const val RECHECK_DELAY_MS = 30 * 60_000L
+    /** First wait before a worker looks again while the condition stays true. */
+    const val RECHECK_START_MS = 3 * 60 * 60_000L
+    /** The wait doubles while the condition stays true, up to this. */
+    const val RECHECK_MAX_MS = 12 * 60 * 60_000L
+    /** Minimum wait before the constraint applies again after a constraint run that saw false (not validated network, VPN). */
+    const val CONSTRAINT_RETRY_DELAY_MS = 15 * 60_000L
 
     /** What the next work request of a condition waits for. */
     enum class Next {
@@ -39,8 +43,38 @@ object DeviceConditionPlan {
         RECHECK,
     }
 
-    /** After a run that saw [actual]: still true keeps re-checking, false waits for the constraint again. */
-    fun nextAfter(actual: Boolean): Next = if (actual) Next.RECHECK else Next.CONSTRAINT
+    /** The next work: what it waits for, the initial delay and, for a re-check, the delay it carries to the next run. */
+    data class FollowUp(val next: Next, val delayMs: Long)
+
+    /** The re-check wait after one that saw the condition still true; [previousMs] is null after a constraint run. */
+    fun nextRecheckDelayMs(previousMs: Long?): Long =
+        if (previousMs == null || previousMs <= 0) RECHECK_START_MS else minOf(previousMs * 2, RECHECK_MAX_MS)
+
+    /**
+     * The work after a run that saw [actual]. [previousRecheckMs] is the delay of the re-check that ran, null for a
+     * constraint run. Still true re-checks rarely, and not at all when [liveInProcess]: the monitor then sees the
+     * condition end itself and re-arms the constraint. False waits for the constraint again; after a constraint run it
+     * first waits [CONSTRAINT_RETRY_DELAY_MS], or a met constraint with a false probe would run in a tight loop.
+     */
+    fun followUp(actual: Boolean, previousRecheckMs: Long?, liveInProcess: Boolean): FollowUp? = when {
+        actual && liveInProcess -> null
+        actual -> FollowUp(Next.RECHECK, nextRecheckDelayMs(previousRecheckMs))
+        else -> FollowUp(Next.CONSTRAINT, if (previousRecheckMs == null) CONSTRAINT_RETRY_DELAY_MS else 0L)
+    }
+
+    /** Conditions that are wanted now and were not at the previous arm; none at the first arm of a process (null). */
+    fun newlyWanted(previous: Set<DeviceCondition>?, wanted: Set<DeviceCondition>): Set<DeviceCondition> =
+        if (previous == null) emptySet() else wanted - previous
+
+    /**
+     * How many app watches of [event]'s name take it: the bus event reaches a watch only when all its arguments equal
+     * the event's data. The worker waits for that many deliveries.
+     */
+    fun expectedDeliveries(tasks: List<AutomationTask>, event: AppEvent): Int =
+        EventWatchController.plan(tasks).groups.count { group ->
+            group.spec.server == AppEvents.SERVER && group.spec.event == event.name &&
+                group.spec.args.all { (key, value) -> event.data[key] == value }
+        }
 
     /**
      * The conditions some ACTIVE approved automation with a watch needs: a `device.charging` trigger whose
@@ -99,16 +133,22 @@ object DeviceConditionScheduler {
         DeviceCondition.UNMETERED -> Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED).build()
     }
 
-    private fun request(condition: DeviceCondition, next: DeviceConditionPlan.Next): OneTimeWorkRequest =
+    private fun request(condition: DeviceCondition, followUp: DeviceConditionPlan.FollowUp): OneTimeWorkRequest =
         OneTimeWorkRequestBuilder<DeviceConditionWorker>()
-            .setInputData(workDataOf(DeviceConditionWorker.KEY_CONDITION to condition.key))
+            .setInputData(
+                if (followUp.next == DeviceConditionPlan.Next.RECHECK)
+                    workDataOf(DeviceConditionWorker.KEY_CONDITION to condition.key, DeviceConditionWorker.KEY_RECHECK_MS to followUp.delayMs)
+                else workDataOf(DeviceConditionWorker.KEY_CONDITION to condition.key),
+            )
             .apply {
-                when (next) {
-                    DeviceConditionPlan.Next.CONSTRAINT -> setConstraints(constraints(condition))
-                    DeviceConditionPlan.Next.RECHECK -> setInitialDelay(DeviceConditionPlan.RECHECK_DELAY_MS, TimeUnit.MILLISECONDS)
-                }
+                if (followUp.next == DeviceConditionPlan.Next.CONSTRAINT) setConstraints(constraints(condition))
+                if (followUp.delayMs > 0) setInitialDelay(followUp.delayMs, TimeUnit.MILLISECONDS)
             }
             .build()
+
+    private val constraintNow = DeviceConditionPlan.FollowUp(DeviceConditionPlan.Next.CONSTRAINT, 0L)
+    /** The conditions wanted at the previous [apply] of this process; null before the first. */
+    @Volatile private var armed: Set<DeviceCondition>? = null
 
     /**
      * Arms the constraint work of every [wanted] condition (KEEP, so pending or running work stays) after a
@@ -117,11 +157,15 @@ object DeviceConditionScheduler {
      */
     fun apply(context: Context, wanted: Set<DeviceCondition>) {
         val state = DeviceState.of(context)
+        val fresh = DeviceConditionPlan.newlyWanted(armed, wanted)
+        armed = wanted
         for (condition in DeviceCondition.values()) {
             if (condition in wanted) {
-                state.seed(condition, DeviceProbe.isTrue(context, condition))
+                val actual = DeviceProbe.isTrue(context, condition)
+                // First arm after none needed it: the real value, not a stale one an earlier automation left behind.
+                if (condition in fresh) state.reset(condition, actual) else state.seed(condition, actual)
                 WorkManager.getInstance(context)
-                    .enqueueUniqueWork(condition.workName, ExistingWorkPolicy.KEEP, request(condition, DeviceConditionPlan.Next.CONSTRAINT))
+                    .enqueueUniqueWork(condition.workName, ExistingWorkPolicy.KEEP, request(condition, constraintNow))
             } else if (state.get(condition) != null) {
                 WorkManager.getInstance(context).cancelUniqueWork(condition.workName)
                 state.clear(condition)
@@ -133,9 +177,15 @@ object DeviceConditionScheduler {
      * Called by the worker for the follow-up work. APPEND_OR_REPLACE chains it after the running work: REPLACE or
      * KEEP would cancel the caller or do nothing.
      */
-    fun followUp(context: Context, condition: DeviceCondition, next: DeviceConditionPlan.Next) {
+    fun followUp(context: Context, condition: DeviceCondition, followUp: DeviceConditionPlan.FollowUp) {
         WorkManager.getInstance(context)
-            .enqueueUniqueWork(condition.workName, ExistingWorkPolicy.APPEND_OR_REPLACE, request(condition, next))
+            .enqueueUniqueWork(condition.workName, ExistingWorkPolicy.APPEND_OR_REPLACE, request(condition, followUp))
+    }
+
+    /** Arms the constraint work again after the live monitor saw the condition end; pending or running work stays (KEEP). */
+    fun rearm(context: Context, condition: DeviceCondition) {
+        WorkManager.getInstance(context)
+            .enqueueUniqueWork(condition.workName, ExistingWorkPolicy.KEEP, request(condition, constraintNow))
     }
 }
 
@@ -155,7 +205,10 @@ class DeviceConditionWorker(context: Context, params: WorkerParameters) : Corout
         // The one decision: only a new transition to true is published, whoever records it first.
         if (state.record(condition, actual)) deliver(container, condition)
         if (condition in DeviceConditionPlan.wanted(container.automation.repository.tasks.value)) {
-            DeviceConditionScheduler.followUp(applicationContext, condition, DeviceConditionPlan.nextAfter(actual))
+            // The live monitor only replaces the re-check while a foreground service keeps this process alive.
+            val live = container.deviceEvents.isActive(condition.event) && container.eventWatches.serviceWanted.value == true
+            val previous = inputData.getLong(KEY_RECHECK_MS, 0L).takeIf { it > 0 }
+            DeviceConditionPlan.followUp(actual, previous, live)?.let { DeviceConditionScheduler.followUp(applicationContext, condition, it) }
         } else {
             state.clear(condition)
         }
@@ -185,14 +238,26 @@ class DeviceConditionWorker(context: Context, params: WorkerParameters) : Corout
             }
             DeviceCondition.UNMETERED -> DeviceTransitions.networkEvent(NetworkState(connected = true, unmetered = true))
         }
+        // Every matching watch reports the event id once its sinks returned; none matching means nothing to wait for.
+        val expected = DeviceConditionPlan.expectedDeliveries(container.automation.repository.tasks.value, event)
+        if (expected == 0) { bus.publish(event); return }
+        var id: String? = null
+        var seen = 0
         // Subscribe to the hand-off signal before publishing; the controller reports it after the sinks returned.
         withTimeoutOrNull(DELIVERY_WAIT_MS) {
-            watches.delivered.onSubscription { bus.emit(event) }.first { it.server == AppEvents.SERVER && it.event == condition.event }
+            watches.delivered
+                .onSubscription { id = bus.publish(event) }
+                .first { delivered ->
+                    delivered.server == AppEvents.SERVER && delivered.event == condition.event &&
+                        delivered.eventId == id && ++seen >= expected
+                }
         }
     }
 
     companion object {
         const val KEY_CONDITION = "condition"
+        /** The delay of the re-check that runs, so the next one can wait longer while nothing changes. */
+        const val KEY_RECHECK_MS = "recheckMs"
         const val READY_WAIT_MS = 30_000L
         const val DELIVERY_WAIT_MS = 120_000L
     }

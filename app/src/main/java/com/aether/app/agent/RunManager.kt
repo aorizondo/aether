@@ -568,6 +568,7 @@ class RunManager(
             initialPrompt = if (resume || subagentContinuation) it.initialPrompt else text,
             initialPromptId = if (resume || subagentContinuation) it.initialPromptId else queuedPromptId ?: "$turnId-user",
             automationRunId = if (resume) it.automationRunId else automationRunId,
+            automationTurnId = (if (resume) it.automationRunId else automationRunId)?.let { turnId } ?: it.automationTurnId,
             completed = false,
             images = if (resume) it.images else imageRefs,
             usedTokens = if (resume || subagentContinuation || goalContinuation) it.usedTokens else 0,
@@ -830,6 +831,7 @@ class RunManager(
                             initialPromptId = record.initialPromptId, durationMs = usage.third, tokens = usage.first,
                             completed = completed, cancelled = cancelled, goalPending = goalPending,
                             automationRunId = record.automationRunId,
+                            turnId = turnId, automationTurnId = record.automationTurnId,
                             reason = controls.flow(sid).value.reason ?: live.value.error)
                     }.getOrNull()
                     val result = if (notifyOnFinish && !goalPending) notifyFinished(sid, if (completed) live.value.error else
@@ -1809,6 +1811,24 @@ class RunManager(
         finally { goalCheckSessionIds.update { it - sid } }
     }
 
+    /** The final app event of a goal chat: its turns publish nothing while the goal is checked (repowiki/81-app-events.md §1.1). */
+    private fun emitGoalEnd(sid: String, turnId: String, completed: Boolean, reason: String?) {
+        val saved = controls.flow(sid).value
+        appScope.launch {
+            runCatching {
+                val session = sessions.session(sid)
+                com.aether.app.events.RunEvents.of(
+                    sessionId = sid, projectId = session?.projectId, chatTitle = session?.title,
+                    isChat = com.aether.app.data.ConversationConfig.decode(session?.conversationJson).isChat,
+                    mode = saved.mode, initialPromptId = saved.initialPromptId, durationMs = saved.elapsedMs,
+                    tokens = saved.usedTokens, completed = completed, cancelled = false, goalPending = false,
+                    automationRunId = saved.automationRunId, reason = reason,
+                    turnId = turnId, automationTurnId = saved.automationTurnId,
+                )?.let { appEvents.emit(it) }
+            }
+        }
+    }
+
     private suspend fun checkAndContinueGoal(
         sid: String,
         runId: String,
@@ -1842,11 +1862,17 @@ class RunManager(
             if (!current.checking) {
                 controls.update(sid) { it.copy(goal = if (outcome == GoalVerdict.Outcome.MET)
                     current.copy(status = GoalState.Status.MET, lastReason = verdict.getOrNull()?.reason) else current) }
+                if (outcome == GoalVerdict.Outcome.MET) emitGoalEnd(sid, turnId, completed = true, reason = null)
                 return@withLock followUps.stop(sid)
             }
             fun finish(status: GoalState.Status, reason: String, summary: String, ok: Boolean) {
                 controls.update(sid) { it.copy(goal = current.copy(status = status, lastReason = reason)) }
                 followUps.stop(sid)
+                when (status) {
+                    GoalState.Status.MET -> emitGoalEnd(sid, turnId, completed = true, reason = null)
+                    GoalState.Status.BLOCKED, GoalState.Status.LIMIT -> emitGoalEnd(sid, turnId, completed = false, reason = reason)
+                    else -> Unit
+                }
                 if (notify) appScope.launch { notifyGoal(sid, ok, summary) }
             }
             val judged = verdict.getOrElse { e ->

@@ -36,8 +36,12 @@ object RunEvents {
         goalPending: Boolean,
         automationRunId: String?,
         reason: String?,
+        turnId: String? = null,
+        automationTurnId: String? = null,
     ): AppEvent? {
         if (automationRunId != null || goalPending || cancelled) return null
+        // Subagent continuations keep the turn of the automation run after it released the chat (R1).
+        if (turnId != null && turnId == automationTurnId) return null
         val name = if (completed) AppEvents.RUN_FINISHED else AppEvents.RUN_FAILED
         val data = buildJsonObject {
             put("sessionId", sessionId)

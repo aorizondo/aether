@@ -65,9 +65,46 @@ class DeviceConditionPlanTest {
         assertTrue(DeviceConditionPlan.wanted(listOf(task("a", AppEvents.RUN_FINISHED))).isEmpty())
     }
 
-    @Test fun `the next work depends on what the run saw`() {
-        assertEquals(DeviceConditionPlan.Next.RECHECK, DeviceConditionPlan.nextAfter(true))
-        assertEquals(DeviceConditionPlan.Next.CONSTRAINT, DeviceConditionPlan.nextAfter(false))
-        assertEquals(30 * 60_000L, DeviceConditionPlan.RECHECK_DELAY_MS)
+    @Test fun `a true condition re-checks rarely and the wait doubles up to the cap`() {
+        val plan = DeviceConditionPlan
+        assertEquals(3 * 60 * 60_000L, plan.RECHECK_START_MS)
+        assertEquals(plan.FollowUp(plan.Next.RECHECK, plan.RECHECK_START_MS), plan.followUp(true, null, false))
+        assertEquals(6 * 60 * 60_000L, plan.followUp(true, plan.RECHECK_START_MS, false)!!.delayMs)
+        assertEquals(12 * 60 * 60_000L, plan.followUp(true, 6 * 60 * 60_000L, false)!!.delayMs)
+        assertEquals(plan.RECHECK_MAX_MS, plan.followUp(true, plan.RECHECK_MAX_MS, false)!!.delayMs)
+    }
+
+    @Test fun `no re-check while the live monitor sees the condition end`() {
+        assertEquals(null, DeviceConditionPlan.followUp(true, null, true))
+        assertEquals(null, DeviceConditionPlan.followUp(true, DeviceConditionPlan.RECHECK_START_MS, true))
+    }
+
+    @Test fun `a constraint run that saw false waits before the constraint applies again`() {
+        val plan = DeviceConditionPlan
+        assertEquals(plan.FollowUp(plan.Next.CONSTRAINT, plan.CONSTRAINT_RETRY_DELAY_MS), plan.followUp(false, null, false))
+        assertEquals(15 * 60_000L, plan.CONSTRAINT_RETRY_DELAY_MS)
+        // A re-check that saw the condition end arms the constraint at once.
+        assertEquals(plan.FollowUp(plan.Next.CONSTRAINT, 0L), plan.followUp(false, plan.RECHECK_START_MS, false))
+    }
+
+    @Test fun `only a condition that was not wanted before is newly wanted`() {
+        val charging = setOf(DeviceCondition.CHARGING)
+        assertTrue(DeviceConditionPlan.newlyWanted(null, charging).isEmpty())
+        assertEquals(charging, DeviceConditionPlan.newlyWanted(emptySet(), charging))
+        assertTrue(DeviceConditionPlan.newlyWanted(charging, charging).isEmpty())
+        assertEquals(setOf(DeviceCondition.UNMETERED), DeviceConditionPlan.newlyWanted(charging, charging + DeviceCondition.UNMETERED))
+    }
+
+    @Test fun `the worker waits for every watch the event reaches`() {
+        val event = DeviceTransitions.chargingEvent(true, "ac", 50)
+        val tasks = listOf(
+            task("a", AppEvents.DEVICE_CHARGING),
+            task("b", AppEvents.DEVICE_CHARGING, charging(true)),
+            task("c", AppEvents.DEVICE_CHARGING, charging(false)),
+            task("d", AppEvents.DEVICE_NETWORK),
+            task("e", AppEvents.DEVICE_CHARGING, server = "beeper"),
+        )
+        assertEquals(2, DeviceConditionPlan.expectedDeliveries(tasks, event))
+        assertEquals(0, DeviceConditionPlan.expectedDeliveries(emptyList(), event))
     }
 }
