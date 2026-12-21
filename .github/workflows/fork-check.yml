@@ -55,6 +55,11 @@ jobs:
         if: always()
         run: python3 .github/scripts/compare-test-results.py
 
+      # Instrumented tests only run on a phone, but they must keep compiling.
+      - name: Compile instrumented tests
+        if: always()
+        run: ./gradlew :app:compileDebugAndroidTestKotlin -PphoneNoNative --build-cache --parallel --stacktrace
+
       - name: Upload test report (on failure)
         if: failure() || steps.tests.outcome == 'failure'
         uses: actions/upload-artifact@v7
