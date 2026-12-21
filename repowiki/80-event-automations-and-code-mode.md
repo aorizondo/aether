@@ -1,6 +1,18 @@
 # Event automations, MCP Events, plugin automations and Code Mode
 
-Status: in progress on `feat/event-automations` (fork aorizondo/aether).
+Status: implemented; device testing pending (`feat/event-automations`, fork aorizondo/aether).
+
+Notes from wiring:
+
+- `input.now` is epoch milliseconds.
+- Listeners run only for globally enabled MCP servers; workspace servers offer
+  no events.
+- Legacy-SSE servers are unsupported for events.
+- Code Mode is on by default and falls back to direct tools when the sandbox
+  self-test fails.
+- Wiring lives in `AppContainer` (`AetherApp.kt`): `eventWatches`,
+  `pluginAutomations` (synced on every configuration revision) and the
+  `AutomationToolHost` subclass that reads `mcp.listEvents`.
 Reference implementation: opencode V2 (`packages/core/src/automation*.ts`,
 `packages/core/src/mcp/client.ts`, `packages/core/src/codemode/*`).
 

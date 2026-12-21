@@ -81,7 +81,7 @@ internal class EventListenerService : Service() {
         )
         return Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_launcher_monochrome)
             .setContentTitle(getString(R.string.event_listener_title))
-            .setContentText(resources.getQuantityString(R.plurals.event_listener_listening, count, count))
+            .setContentText(getString(R.string.event_listener_listening, count))
             .setContentIntent(PendingIntent.getActivity(this, ID, open, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE))
             .setOngoing(true).setOnlyAlertOnce(true).setCategory(Notification.CATEGORY_SERVICE)
             .addAction(Notification.Action.Builder(null, getString(R.string.event_listener_stop), stop).build())
