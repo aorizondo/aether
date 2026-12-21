@@ -11,7 +11,7 @@ data class SseEvent(val event: String?, val data: String, val id: String?)
  * Comment lines (starting with `:`) and unknown fields are ignored, and blocks
  * without any `data:` line are not dispatched.
  */
-class SseParser {
+class SseParser(private val maxEventChars: Int = MAX_MESSAGE_BYTES) {
 
     private var event: String? = null
     private var id: String? = null
@@ -34,6 +34,9 @@ class SseParser {
         when (field) {
             "event" -> event = value
             "data" -> {
+                if (data.length + value.length + 1 > maxEventChars) {
+                    throw McpMessageTooLargeException("SSE event longer than $maxEventChars characters")
+                }
                 if (hasData) data.append('\n')
                 data.append(value)
                 hasData = true
@@ -62,14 +65,30 @@ object SseReader {
     /**
      * Blocking: reads [source] line by line until exhaustion and calls
      * [onEvent] as soon as each event completes. A final event without a
-     * trailing blank line is still delivered. Does not close [source].
+     * trailing blank line is still delivered. Does not close [source]. A line or
+     * event over [maxBytes] fails with [McpMessageTooLargeException].
      */
-    fun read(source: BufferedSource, onEvent: (SseEvent) -> Unit) {
-        val parser = SseParser()
+    fun read(source: BufferedSource, maxBytes: Int = MAX_MESSAGE_BYTES, onEvent: (SseEvent) -> Unit) {
+        val parser = SseParser(maxBytes)
         while (true) {
-            val line = source.readUtf8Line() ?: break
+            val line = readLine(source, maxBytes) ?: break
             parser.feed(line)?.let(onEvent)
         }
         parser.flush()?.let(onEvent)
+    }
+
+    /** Like readUtf8Line, but a line longer than [max] bytes throws instead of growing without limit. */
+    private fun readLine(source: BufferedSource, max: Int): String? {
+        val end = source.indexOf('\n'.code.toByte(), 0, max.toLong() + 1)
+        if (end >= 0) {
+            val line = source.readUtf8(end)
+            source.skip(1)
+            return line
+        }
+        if (source.request(max.toLong() + 1)) {
+            throw McpMessageTooLargeException("SSE line longer than $max bytes")
+        }
+        // End of stream without a final newline: whatever is left is the last line.
+        return if (source.exhausted()) null else source.readUtf8()
     }
 }

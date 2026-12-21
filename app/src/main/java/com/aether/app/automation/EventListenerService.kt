@@ -1,5 +1,7 @@
 package com.aether.app.automation
 
+import android.app.Activity
+import android.app.Application
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -10,6 +12,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
 import androidx.core.content.ContextCompat
 import com.aether.app.AetherApp
@@ -25,8 +28,9 @@ import kotlinx.coroutines.launch
 
 /**
  * Opt-in foreground service that keeps the process alive while MCP event
- * watches run. It owns no watches: [EventWatchController] starts and stops it,
- * and it shows how many watches the controller reports through [bind].
+ * watches run. It owns no watches: [EventWatchController] only starts it; once
+ * startForeground has run, the service stops itself when the controller reports
+ * through [bind] that it is no longer wanted, and shows the watch count.
  */
 internal class EventListenerService : Service() {
 
@@ -42,16 +46,22 @@ internal class EventListenerService : Service() {
         if (Build.VERSION.SDK_INT >= 34) startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         else startForeground(ID, notification)
         val flow = watchCount
-        if (flow == null) {
-            stopSelf()
+        val wanted = serviceWanted
+        if (flow == null || wanted == null) {
+            stopSelfNow()
             return
         }
         scope.launch {
-            flow.collect { n ->
-                if (n <= 0) stopSelf()
-                else AppNotifications.post(this@EventListenerService, ID, notification(n))
-            }
+            flow.collect { n -> if (n > 0) AppNotifications.post(this@EventListenerService, ID, notification(n)) }
         }
+        // startForeground has run by now, so stopping here is always legal. null means the controller
+        // has not reconciled yet (its counts are not real), so only an explicit false stops the service.
+        scope.launch { wanted.collect { if (it == false) stopSelfNow() } }
+    }
+
+    private fun stopSelfNow() {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -94,29 +104,47 @@ internal class EventListenerService : Service() {
         private const val ACTION_STOP = "com.aether.app.automation.EVENT_LISTENER_STOP"
 
         @Volatile private var watchCount: StateFlow<Int>? = null
+        @Volatile private var serviceWanted: StateFlow<Boolean?>? = null
         @Volatile private var onStopRequested: (() -> Unit)? = null
 
         /**
-         * Connects the service to the controller: [count] is its watch count and
-         * [onStop] runs when the user taps Stop (disable the setting there).
+         * Connects the service to the controller: [count] is its watch count, [wanted] says whether
+         * the service should run (null until the controller is ready) and [onStop] runs when the user
+         * taps Stop (disable the setting there).
          */
-        fun bind(count: StateFlow<Int>, onStop: () -> Unit) {
+        fun bind(count: StateFlow<Int>, wanted: StateFlow<Boolean?>, onStop: () -> Unit) {
             watchCount = count
+            serviceWanted = wanted
             onStopRequested = onStop
         }
 
-        /** Start/stop handle for [EventWatchController]; failures (background start limits) are ignored. */
+        /**
+         * Start handle for [EventWatchController]. A refused start (background start limits) is
+         * retried the next time an activity comes to the foreground, and on the controller's next change.
+         */
         fun control(context: Context): EventServiceControl {
             val app = context.applicationContext
-            return object : EventServiceControl {
-                override fun start() {
-                    runCatching { ContextCompat.startForegroundService(app, Intent(app, EventListenerService::class.java)) }
-                }
+            val control = object : EventServiceControl {
+                @Volatile var refused = false
 
-                override fun stop() {
-                    runCatching { app.stopService(Intent(app, EventListenerService::class.java)) }
+                override fun start() {
+                    refused = runCatching {
+                        ContextCompat.startForegroundService(app, Intent(app, EventListenerService::class.java))
+                    }.isFailure
                 }
             }
+            (app as? Application)?.registerActivityLifecycleCallbacks(object : Application.ActivityLifecycleCallbacks {
+                override fun onActivityStarted(activity: Activity) {
+                    if (control.refused && serviceWanted?.value == true) control.start()
+                }
+                override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+                override fun onActivityResumed(activity: Activity) = Unit
+                override fun onActivityPaused(activity: Activity) = Unit
+                override fun onActivityStopped(activity: Activity) = Unit
+                override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+                override fun onActivityDestroyed(activity: Activity) = Unit
+            })
+            return control
         }
     }
 }

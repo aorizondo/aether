@@ -1,7 +1,6 @@
 package com.aether.app.tools.mcp
 
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
@@ -14,13 +13,15 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import java.io.IOException
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** The watch cannot go on for a reason retrying will not fix (not supported, not enabled, not offered). */
 class EventsUnavailableException(message: String) : Exception(message)
 
 /** The server ended an open stream with a `notifications/events/terminated` error. */
 class EventStreamTerminatedException(val code: Int, message: String) : Exception(message)
+
+/** The consumer fell behind and the local buffer filled up; the stream is reopened from the last delivered cursor. */
+class EventBufferOverflowException : IOException("The event buffer overflowed")
 
 /** No message (not even a heartbeat) arrived within the silence deadline. */
 class EventStreamSilentException(message: String) : IOException(message)
@@ -58,7 +59,7 @@ internal object EventWatchRules {
     }
 
     fun classify(error: Throwable?): ErrorAction = when (error) {
-        is EventsUnavailableException -> ErrorAction.END
+        is EventsUnavailableException, is McpAuthRequiredException -> ErrorAction.END
         is McpRpcException -> classify(error.code)
         is EventStreamTerminatedException -> classify(error.code)
         else -> ErrorAction.BACKOFF
@@ -166,16 +167,17 @@ internal class McpEventWatcher(
         var attempt = 0
         var relisted = false
         while (true) {
-            val dropped = AtomicBoolean(false)
-            // Overflow drops the oldest message; losing an event is flagged on the next one.
-            val inbox = Channel<EventNotification>(EventWatchRules.BUFFER, BufferOverflow.DROP_OLDEST) {
-                if (it is EventNotification.Event) dropped.set(true)
-            }
+            // A full buffer never drops silently: the stream is closed after the buffered messages and
+            // reopened from the last delivered cursor, so the server replays what did not fit.
+            val inbox = Channel<EventNotification>(EventWatchRules.BUFFER)
             val cursor = tracker.position.cursor
             val params = streamParams(spec, tracker.position, if (cursor != null) EventWatchRules.REPLAY_LIMIT_MS else null)
             val streamJob = launch {
                 try {
-                    opener.open(params) { inbox.trySend(it) }
+                    opener.open(params) {
+                        val sent = inbox.trySend(it)
+                        if (sent.isFailure && !sent.isClosed) inbox.close(EventBufferOverflowException())
+                    }
                     inbox.close()
                 } catch (e: CancellationException) {
                     inbox.close()
@@ -198,7 +200,6 @@ internal class McpEventWatcher(
                     failure = received.exceptionOrNull() ?: IOException("MCP server closed the event stream")
                     break
                 }
-                if (dropped.getAndSet(false)) tracker.markGap()
                 val outcome = tracker.accept(received.getOrThrow())
                 var stop = false
                 when (outcome) {
@@ -219,6 +220,8 @@ internal class McpEventWatcher(
             }
             streamJob.cancelAndJoin()
             inbox.cancel()
+            // Without a cursor the server cannot replay what overflowed: say so on the next event.
+            if (failure is EventBufferOverflowException && tracker.position.cursor == null) tracker.markGap()
 
             if (endReason != null) {
                 send(EventUpdate.Ended(endReason))

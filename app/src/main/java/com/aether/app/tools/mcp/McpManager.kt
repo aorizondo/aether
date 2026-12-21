@@ -16,6 +16,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -140,11 +142,11 @@ class McpManager(
     }
 
     private suspend fun persist(list: List<McpServerConfig>) {
-        _servers.value.filter { previous -> list.none { it == previous } }.forEach {
-            disconnect(it.name)
-            closeEventListener(it.name)
-        }
+        val removed = _servers.value.filter { previous -> list.none { it == previous } }
+        removed.forEach { disconnect(it.name) }
         _servers.value = list
+        // After publishing: a watch that reconnects now sees the new config, not the one being closed.
+        removed.forEach { closeEventListener(it.name) }
         ioLock.withLock {
             withContext(Dispatchers.IO) {
                 runCatching {
@@ -742,6 +744,37 @@ class McpManager(
         names.forEach { closeEventListener(it) }
     }
 
+    /** Watches and listings currently using the listener of a server; at zero the listener is released. */
+    private val eventUsers = HashMap<String, Int>()
+
+    private fun retainEventListener(name: String) {
+        synchronized(eventListeners) { eventUsers[name] = (eventUsers[name] ?: 0) + 1 }
+    }
+
+    private fun releaseEventListener(name: String) {
+        val gone = synchronized(eventListeners) {
+            val left = (eventUsers[name] ?: 1) - 1
+            if (left > 0) {
+                eventUsers[name] = left
+                null
+            } else {
+                eventUsers.remove(name)
+                eventListeners.remove(name)
+            }
+        }
+        // Only the connection goes; the type cache and the support state stay for the UI.
+        gone?.client?.close()
+    }
+
+    /** Records a 401 from a listener connection the way tool calls do, then rethrows it. */
+    private suspend fun <T> recordingAuth(name: String, block: suspend () -> T): T = try {
+        block()
+    } catch (e: McpAuthRequiredException) {
+        recordAuth(name, e)
+        setEventSupport(name, McpEventSupport("error", "Authorization required."))
+        throw e
+    }
+
     /**
      * Listener connections exist only for global servers that are enabled, the same check
      * [activeTools] applies to them. Workspace servers need a workspace and its trust record,
@@ -773,6 +806,8 @@ class McpManager(
                 when (val verdict = eraProbe.verdict(config) { McpEraProbe.run(client, config.isRemote) }) {
                     EraVerdict.Legacy -> throw legacyEra(name)
                     is EraVerdict.Unknown -> {
+                        // A 401 is not a transient failure: callers record it and end the watch.
+                        verdict.auth?.let { throw it }
                         setEventSupport(name, McpEventSupport("error", verdict.reason))
                         throw java.io.IOException("Could not tell which MCP version '$name' speaks: ${verdict.reason}")
                     }
@@ -803,20 +838,28 @@ class McpManager(
         eventTypeCache[server]?.let { (at, types) ->
             if (System.currentTimeMillis() - at < EVENT_TYPES_TTL_MS) return types
         }
-        val client = listenerFor(server).client
-        val all = mutableListOf<McpEventType>()
-        var cursor: String? = null
-        for (page in 0 until MAX_EVENT_PAGES) {
-            val result = client.request(
-                McpEvents.METHOD_LIST,
-                buildJsonObject { cursor?.let { put("cursor", it) } },
-            )
-            val (types, next) = decodeEventTypes(result)
-            all += types
-            cursor = next ?: break
+        // A listener opened only for this listing is released afterwards unless a watch uses it.
+        retainEventListener(server)
+        try {
+            return recordingAuth(server) {
+                val client = listenerFor(server).client
+                val all = mutableListOf<McpEventType>()
+                var cursor: String? = null
+                for (page in 0 until MAX_EVENT_PAGES) {
+                    val result = client.request(
+                        McpEvents.METHOD_LIST,
+                        buildJsonObject { cursor?.let { put("cursor", it) } },
+                    )
+                    val (types, next) = decodeEventTypes(result)
+                    all += types
+                    cursor = next ?: break
+                }
+                eventTypeCache[server] = System.currentTimeMillis() to all
+                all
+            }
+        } finally {
+            releaseEventListener(server)
         }
-        eventTypeCache[server] = System.currentTimeMillis() to all
-        return all
     }
 
     /** The event must be listed with push delivery and without `x-mcp-header` arguments. */
@@ -839,10 +882,12 @@ class McpManager(
     override fun follow(spec: EventWatchSpec, from: EventPosition): kotlinx.coroutines.flow.Flow<EventUpdate> {
         val opener = object : EventStreamOpener {
             override suspend fun open(params: kotlinx.serialization.json.JsonObject, onNotification: (EventNotification) -> Unit) {
-                val client = listenerFor(spec.server).client
-                requireStreamable(spec)
-                client.stream(McpEvents.METHOD_STREAM, params) { method, p ->
-                    decodeEventNotification(method, p)?.let(onNotification)
+                recordingAuth(spec.server) {
+                    val client = listenerFor(spec.server).client
+                    requireStreamable(spec)
+                    client.stream(McpEvents.METHOD_STREAM, params) { method, p ->
+                        decodeEventNotification(method, p)?.let(onNotification)
+                    }
                 }
             }
 
@@ -851,7 +896,10 @@ class McpManager(
                 listEvents(spec.server)
             }
         }
+        // The listener lives as long as a watch collects (reconnects included) and goes with the last one.
         return McpEventWatcher(spec, opener).follow(from)
+            .onStart { retainEventListener(spec.server) }
+            .onCompletion { releaseEventListener(spec.server) }
     }
 
     private fun logFile(name: String): File =

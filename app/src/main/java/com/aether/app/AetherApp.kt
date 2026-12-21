@@ -485,6 +485,9 @@ class AppContainer(val appContext: Context) {
         store = com.aether.app.tools.mcp.EventWatchStore(appContext),
         listenerServiceEnabled = settings.settings.map { it.eventListenerServiceEnabled }.distinctUntilChanged(),
         service = com.aether.app.automation.EventListenerService.control(appContext),
+        serverStates = combine(mcp.servers, mcp.statuses) { servers, statuses ->
+            servers.associate { it.name to (com.aether.app.tools.mcp.McpEraProbe.configHash(it) + "|" + statuses[it.name]?.state) }
+        },
     )
     val reminders = com.aether.app.reminders.ReminderManager(appContext)
     val clockAlarms = com.aether.app.reminders.ClockAlarms(appContext)
@@ -506,7 +509,7 @@ class AppContainer(val appContext: Context) {
     suspend fun refreshGitHubAuth() = linuxEnv.refreshGitHub(shizuku, strict = true)
 
     init {
-        com.aether.app.automation.EventListenerService.bind(eventWatches.watchCount) {
+        com.aether.app.automation.EventListenerService.bind(eventWatches.watchCount, eventWatches.serviceWanted) {
             automationScope.launch { settings.setEventListenerServiceEnabled(false) }
         }
         eventWatches.start()

@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
@@ -25,10 +25,13 @@ import kotlinx.serialization.json.JsonPrimitive
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicReference
 
-/** Starts and stops the foreground service that keeps watches alive in the background. */
+/**
+ * Starts the foreground service that keeps watches alive in the background. It is never
+ * stopped from here: the service watches [EventWatchController.serviceWanted] and ends
+ * itself once it has called startForeground, so a quick 1 to 0 cannot crash it.
+ */
 interface EventServiceControl {
     fun start()
-    fun stop()
 }
 
 /** Automations that share one watch. */
@@ -51,6 +54,8 @@ class EventWatchController(
     private val store: EventWatchStore,
     private val listenerServiceEnabled: Flow<Boolean>,
     private val service: EventServiceControl,
+    /** Per MCP server name, a value that changes when its config or auth state changes; ended watches of it restart. */
+    private val serverStates: Flow<Map<String, String>> = emptyFlow(),
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ) {
 
@@ -61,12 +66,25 @@ class EventWatchController(
     private val _watchCount = MutableStateFlow(0)
     private val _ended = MutableStateFlow<Map<String, String>>(emptyMap())
     private val _overflow = MutableStateFlow<List<EventWatchSpec>>(emptyList())
+    private val _ready = MutableStateFlow(false)
+    private val _serviceWanted = MutableStateFlow<Boolean?>(null)
     private var supervisor: Job? = null
+    private var lastPlan: WatchPlan? = null
+    private var lastServerStates: Map<String, String>? = null
 
     /** Number of watches that are running (ended ones do not count). */
     val watchCount: StateFlow<Int> = _watchCount
 
-    /** Watch key to the reason it ended; such a watch restarts only once no automation uses it and one does again. */
+    /**
+     * What the foreground service should do: null until the first reconcile is done (counts before
+     * that say nothing), then whether the setting is on and at least one watch runs.
+     */
+    val serviceWanted: StateFlow<Boolean?> = _serviceWanted
+
+    /**
+     * Watch key to the reason it ended; such a watch restarts when no automation uses it and one does again,
+     * or when its server's config or auth state changes.
+     */
     val endedWatches: StateFlow<Map<String, String>> = _ended
 
     /** Specs that exceeded [MAX_WATCHES] and are not watched. */
@@ -76,11 +94,21 @@ class EventWatchController(
         synchronized(lock) {
             if (supervisor != null) return
             supervisor = scope.launch {
-                launch { tasks.collect { reconcile(plan(it)) } }
                 launch {
-                    combine(listenerServiceEnabled, watchCount) { enabled, count -> enabled && count > 0 }
-                        .distinctUntilChanged()
-                        .collect { if (it) service.start() else service.stop() }
+                    tasks.collect {
+                        reconcile(plan(it))
+                        _ready.value = true
+                    }
+                }
+                launch { serverStates.collect { onServerStates(it) } }
+                launch {
+                    combine(listenerServiceEnabled, watchCount, _ready) { enabled, count, ready ->
+                        if (!ready) null else enabled && count > 0
+                    }.collect {
+                        _serviceWanted.value = it
+                        // Not de-duplicated: every change is another try if an earlier start was refused.
+                        if (it == true) service.start()
+                    }
                 }
             }
         }
@@ -95,37 +123,64 @@ class EventWatchController(
         running.forEach { it.job.cancel() }
         store.flushAll()
         _watchCount.value = 0
-        service.stop()
+        // The service sees this and stops itself; cancelling the jobs released the MCP listeners.
+        _serviceWanted.value = false
+    }
+
+    /** Server config or auth state changed: watches that ended for that server get another chance. */
+    private fun onServerStates(states: Map<String, String>) {
+        synchronized(lock) {
+            if (supervisor == null) return
+            val previous = lastServerStates
+            lastServerStates = states
+            if (previous == null) return
+            val ended = _ended.value
+            val retry = watches.filter { (key, running) ->
+                key in ended && previous[running.spec.server] != states[running.spec.server]
+            }.keys
+            if (retry.isEmpty()) return
+            // The position stays in the store: the restarted watch continues from it.
+            retry.forEach { watches.remove(it)?.job?.cancel() }
+            _ended.update { it - retry }
+            lastPlan?.let { reconcileLocked(it, mutableListOf()) }
+        }
     }
 
     private fun reconcile(plan: WatchPlan) {
         val dropped = mutableListOf<Pair<String, Job>>()
         synchronized(lock) {
             if (supervisor == null) return
-            val wanted = plan.groups.associateBy { it.key }
-            watches.keys.filter { it !in wanted }.forEach { key ->
-                watches.remove(key)?.let { dropped += key to it.job }
-            }
-            _ended.update { ended -> ended.filterKeys { it in wanted } }
-            for (group in plan.groups) {
-                val existing = watches[group.key]
-                if (existing != null) {
-                    existing.automations.set(group.automationIds)
-                } else {
-                    val ids = AtomicReference(group.automationIds)
-                    watches[group.key] = Running(group.spec, ids, scope.launch { runWatch(group.key, group.spec, ids) })
-                }
-            }
-            _overflow.value = plan.overflow.map { it.spec }
-            refreshCount()
+            lastPlan = plan
+            reconcileLocked(plan, dropped)
         }
         // A watch nobody needs forgets its position; wait for its last write first.
         dropped.forEach { (key, job) ->
             scope.launch {
                 job.cancelAndJoin()
-                store.remove(key)
+                // A watch added again meanwhile keeps its position.
+                synchronized(lock) { if (key !in watches) store.remove(key) }
             }
         }
+    }
+
+    /** Caller holds [lock]. Watches nobody needs any more are removed and added to [dropped]. */
+    private fun reconcileLocked(plan: WatchPlan, dropped: MutableList<Pair<String, Job>>) {
+        val wanted = plan.groups.associateBy { it.key }
+        watches.keys.filter { it !in wanted }.forEach { key ->
+            watches.remove(key)?.let { dropped += key to it.job }
+        }
+        _ended.update { ended -> ended.filterKeys { it in wanted } }
+        for (group in plan.groups) {
+            val existing = watches[group.key]
+            if (existing != null) {
+                existing.automations.set(group.automationIds)
+            } else {
+                val ids = AtomicReference(group.automationIds)
+                watches[group.key] = Running(group.spec, ids, scope.launch { runWatch(group.key, group.spec, ids) })
+            }
+        }
+        _overflow.value = plan.overflow.map { it.spec }
+        refreshCount()
     }
 
     private fun refreshCount() {

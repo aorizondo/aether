@@ -52,6 +52,30 @@ class McpHttpException(val status: Int, message: String) : Exception(message)
 /** A request exceeded its own timeout. */
 class McpTimeoutException(message: String) : IOException(message)
 
+/** The stdio server process ended (EOF on its output) while a request was waiting. */
+class McpProcessExitedException(message: String) : IOException(message)
+
+/** A stdio line or SSE event exceeded [MAX_MESSAGE_BYTES]. */
+class McpMessageTooLargeException(message: String) : IOException(message)
+
+/** Cap for one SSE event and one stdio line, so a hostile or broken server cannot exhaust memory. */
+const val MAX_MESSAGE_BYTES = 4 * 1024 * 1024
+
+/**
+ * Reads one line (terminated by `\n`, a trailing `\r` is dropped); null at end of stream.
+ * Throws [McpMessageTooLargeException] when the line is longer than [max] characters.
+ */
+internal fun readBoundedLine(reader: java.io.Reader, max: Int = MAX_MESSAGE_BYTES): String? {
+    val sb = StringBuilder()
+    while (true) {
+        val c = reader.read()
+        if (c < 0) return if (sb.isEmpty()) null else sb.toString().removeSuffix("\r")
+        if (c == '\n'.code) return sb.toString().removeSuffix("\r")
+        if (sb.length >= max) throw McpMessageTooLargeException("MCP server sent a line longer than $max characters")
+        sb.append(c.toChar())
+    }
+}
+
 /** Wire details of protocol 2026-07-28 that need no I/O. */
 internal object ModernProtocol {
     const val VERSION = "2026-07-28"
@@ -113,9 +137,12 @@ internal object ModernProtocol {
         ((data as? JsonObject)?.get("supported") as? JsonArray).orEmpty()
             .mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
 
-    /** A listed version other than [current] that this client's wire format covers (2026-07-28 or later). */
+    /** Versions whose wire format this client implements. */
+    val IMPLEMENTED_VERSIONS = setOf(VERSION)
+
+    /** A listed version other than [current] that this client implements. */
     fun retryVersion(current: String, supported: List<String>): String? =
-        supported.filter { it != current && it >= VERSION }.maxOrNull()
+        supported.filter { it != current && it in IMPLEMENTED_VERSIONS }.maxOrNull()
 
     /** The result object, or an exception for an error answer or an `input_required` result. */
     fun resultOf(response: JsonObject, method: String): JsonObject {
@@ -191,20 +218,21 @@ internal abstract class ModernClientBase : McpModernClient {
         var retried = false
         while (true) {
             val used = version
-            val response = try {
-                if (timeoutMs > 0) {
-                    withTimeout(timeoutMs) {
+            try {
+                val response = try {
+                    if (timeoutMs > 0) {
+                        withTimeout(timeoutMs) {
+                            exchange(method, params, ModernProtocol.withMeta(params, used), used, onNotification)
+                        }
+                    } else {
                         exchange(method, params, ModernProtocol.withMeta(params, used), used, onNotification)
                     }
-                } else {
-                    exchange(method, params, ModernProtocol.withMeta(params, used), used, onNotification)
+                } catch (e: TimeoutCancellationException) {
+                    throw McpTimeoutException("MCP $method timed out after ${timeoutMs}ms")
                 }
-            } catch (e: TimeoutCancellationException) {
-                throw McpTimeoutException("MCP $method timed out after ${timeoutMs}ms")
-            }
-            try {
                 return ModernProtocol.resultOf(response, method)
             } catch (e: McpRpcException) {
+                // Raised by resultOf for a 200 answer, or by exchange itself for a non-2xx HTTP answer.
                 if (e.code == McpEvents.ERROR_UNSUPPORTED_PROTOCOL_VERSION && !retried) {
                     val next = ModernProtocol.retryVersion(used, ModernProtocol.supportedVersionsOf(e.data))
                     if (next != null) {
@@ -384,24 +412,29 @@ internal class StdioModernClient(
             process = proc
             writer = proc.outputStream.bufferedWriter()
             scope.launch {
+                var failure: IOException? = null
                 try {
                     proc.inputStream.bufferedReader().use { reader ->
                         while (true) {
-                            val line = reader.readLine() ?: break
+                            val line = readBoundedLine(reader) ?: break
                             if (line.isNotBlank()) handle(line)
                         }
                     }
+                } catch (e: McpMessageTooLargeException) {
+                    failure = IOException("MCP server '$serverName' sent a message over $MAX_MESSAGE_BYTES bytes", e)
+                    runCatching { proc.destroy() }
                 } catch (_: Exception) {
                     // Destroyed or IO error: treated as the end of the stream.
                 }
-                markDead()
+                markDead(failure)
             }
         }
     }
 
-    private fun markDead() {
+    /** Fails every waiting request with [error], by default as a process exit. */
+    private fun markDead(error: IOException? = null) {
         dead = true
-        val closedError = IOException("MCP server '$serverName' closed the connection")
+        val closedError = error ?: McpProcessExitedException("MCP server '$serverName' closed the connection")
         pending.values.forEach { it.completeExceptionally(closedError) }
     }
 
@@ -459,14 +492,14 @@ internal class StdioModernClient(
         version: String,
         onNotification: ((String, JsonObject?) -> Unit)?,
     ): JsonObject {
-        if (dead) throw IOException("MCP server '$serverName' closed the connection")
+        if (dead) throw McpProcessExitedException("MCP server '$serverName' closed the connection")
         val id = nextId.getAndIncrement()
         val key = id.toString()
         val deferred = CompletableDeferred<JsonObject>()
         pending[key] = deferred
         if (onNotification != null) streams[key] = onNotification
         try {
-            if (dead) throw IOException("MCP server '$serverName' closed the connection")
+            if (dead) throw McpProcessExitedException("MCP server '$serverName' closed the connection")
             writeLine(ModernProtocol.requestLine(id, method, params))
             return deferred.await()
         } catch (e: CancellationException) {

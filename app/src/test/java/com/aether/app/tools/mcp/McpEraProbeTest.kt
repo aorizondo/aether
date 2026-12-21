@@ -45,10 +45,62 @@ class McpEraProbeTest {
     }
 
     @Test
-    fun `stdio failures of any other kind are legacy`() {
+    fun `stdio json rpc errors and a process exit are legacy`() {
         assertEquals(EraVerdict.Legacy, McpEraProbe.classifyFailure(McpRpcException(-32601, "nope"), false))
-        assertEquals(EraVerdict.Legacy, McpEraProbe.classifyFailure(McpTimeoutException("t"), false))
-        assertEquals(EraVerdict.Legacy, McpEraProbe.classifyFailure(java.io.IOException("eof"), false))
+        assertEquals(EraVerdict.Legacy, McpEraProbe.classifyFailure(McpProcessExitedException("eof"), false))
+    }
+
+    @Test
+    fun `stdio timeouts and io errors are no evidence`() {
+        val timeout = McpEraProbe.classifyFailure(McpTimeoutException("t"), false)
+        assertTrue(timeout is EraVerdict.Unknown && timeout.timedOut)
+        val io = McpEraProbe.classifyFailure(java.io.IOException("broken pipe"), false)
+        assertTrue(io is EraVerdict.Unknown && !io.timedOut)
+    }
+
+    @Test
+    fun `a 401 is unknown and carries the auth exception`() {
+        val auth = McpAuthRequiredException("https://x.test/meta", "auth")
+        val verdict = McpEraProbe.classifyFailure(auth, remote = true) as EraVerdict.Unknown
+        assertTrue(verdict.auth === auth)
+    }
+
+    @Test
+    fun `three consecutive stdio timeouts cache a legacy verdict for one hour only`() = runBlocking {
+        var now = 1_000L
+        val probe = McpEraProbe(MemoryEraCache()) { now }
+        var calls = 0
+        val timeout = EraVerdict.Unknown("slow", timedOut = true)
+        assertEquals(timeout, probe.verdict(config) { calls++; timeout })
+        assertEquals(timeout, probe.verdict(config) { calls++; timeout })
+        assertNull(probe.cached(config))
+        assertEquals(EraVerdict.Legacy, probe.verdict(config) { calls++; timeout })
+        assertEquals(3, calls)
+        // Cached now: no further probe.
+        assertEquals(EraVerdict.Legacy, probe.verdict(config) { calls++; EraVerdict.Modern(true) })
+        assertEquals(3, calls)
+        now += McpEraProbe.SHORT_TTL_MS - 1
+        assertEquals(EraVerdict.Legacy, probe.cached(config))
+        now += 1
+        assertNull(probe.cached(config))
+    }
+
+    @Test
+    fun `a successful probe resets the timeout count`() = runBlocking {
+        val probe = McpEraProbe(MemoryEraCache()) { 1_000L }
+        val timeout = EraVerdict.Unknown("slow", timedOut = true)
+        probe.verdict(config) { timeout }
+        probe.verdict(config) { timeout }
+        probe.verdict(config) { EraVerdict.Unknown("other") }
+        probe.verdict(config) { timeout }
+        probe.verdict(config) { timeout }
+        assertNull(probe.cached(config))
+    }
+
+    @Test
+    fun `the stdio probe waits longer than the http probe`() {
+        assertTrue(McpEraProbe.STDIO_TIMEOUT_MS >= 45_000L)
+        assertTrue(McpEraProbe.STDIO_TIMEOUT_MS > McpEraProbe.HTTP_TIMEOUT_MS)
     }
 
     @Test

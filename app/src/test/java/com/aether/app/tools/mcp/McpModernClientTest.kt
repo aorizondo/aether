@@ -66,7 +66,9 @@ class McpModernClientTest {
 
     @Test
     fun `retry version needs a listed modern version other than the current one`() {
-        assertEquals("2026-09-01", ModernProtocol.retryVersion("2026-07-28", listOf("2025-06-18", "2026-09-01", "2026-07-28")))
+        // Only versions this client implements are retried, never a newer one it cannot speak.
+        assertNull(ModernProtocol.retryVersion("2026-07-28", listOf("2025-06-18", "2026-09-01", "2026-07-28")))
+        assertEquals("2026-07-28", ModernProtocol.retryVersion("2026-09-01", listOf("2025-06-18", "2026-09-01", "2026-07-28")))
         assertNull(ModernProtocol.retryVersion("2026-07-28", listOf("2025-06-18", "2026-07-28")))
         assertEquals(
             listOf("a", "b"),
@@ -97,6 +99,22 @@ class McpModernClientTest {
             fail("expected input_required failure")
         } catch (e: McpRpcException) {
             assertTrue(e.message!!.contains("input_required"))
+        }
+    }
+
+    @Test
+    fun `bounded line reader splits lines and rejects oversized ones`() {
+        val reader = java.io.StringReader("one\r\ntwo\nlast")
+        assertEquals("one", readBoundedLine(reader, 10))
+        assertEquals("two", readBoundedLine(reader, 10))
+        assertEquals("last", readBoundedLine(reader, 10))
+        assertNull(readBoundedLine(reader, 10))
+        assertEquals("12345", readBoundedLine(java.io.StringReader("12345\n"), 5))
+        try {
+            readBoundedLine(java.io.StringReader("123456\n"), 5)
+            fail("expected McpMessageTooLargeException")
+        } catch (e: McpMessageTooLargeException) {
+            // expected
         }
     }
 }

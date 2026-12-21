@@ -71,4 +71,33 @@ class SseReaderTest {
         val first = listOf("data: 1", "").mapNotNull { parser.feed(it) }
         assertEquals(listOf("1"), first.map { it.data })
     }
+
+    @Test
+    fun `a line over the cap fails the stream`() {
+        val text = "data: " + "x".repeat(50) + "\n\n"
+        try {
+            SseReader.read(Buffer().writeUtf8(text), 20) { }
+            org.junit.Assert.fail("expected McpMessageTooLargeException")
+        } catch (e: McpMessageTooLargeException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun `an event over the cap fails even when its lines are short`() {
+        val text = (1..10).joinToString("") { "data: 0123456789\n" } + "\n"
+        try {
+            SseReader.read(Buffer().writeUtf8(text), 64) { }
+            org.junit.Assert.fail("expected McpMessageTooLargeException")
+        } catch (e: McpMessageTooLargeException) {
+            // expected
+        }
+    }
+
+    @Test
+    fun `lines and events within the cap still parse`() {
+        val out = mutableListOf<SseEvent>()
+        SseReader.read(Buffer().writeUtf8("data: 12345678\n\ndata: tail"), 14) { out += it }
+        assertEquals(listOf("12345678", "tail"), out.map { it.data })
+    }
 }

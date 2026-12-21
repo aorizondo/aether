@@ -135,7 +135,6 @@ internal class StreamableHttpTransport(
 ) : McpTransport {
 
     override val incoming = Channel<String>(Channel.UNLIMITED)
-    private val json = Json { ignoreUnknownKeys = true }
     private val mediaJson = "application/json".toMediaTypeOrNull()
     @Volatile private var sessionId: String? = null
 
@@ -187,7 +186,14 @@ internal class StreamableHttpTransport(
         val isSse = resp.header("Content-Type").orEmpty().contains("text/event-stream")
         activeCalls += call
         try {
-            scope.launch { readBody(resp, call, isSse, requestId) }
+            // A launch on a cancelled scope never runs its body, so nothing else would close resp.
+            val job = scope.launch { readBody(resp, call, isSse, requestId) }
+            job.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    activeCalls -= call
+                    resp.close()
+                }
+            }
         } catch (e: Exception) {
             activeCalls -= call
             resp.close()
@@ -207,7 +213,9 @@ internal class StreamableHttpTransport(
                     if (body.isNotBlank()) incoming.trySend(body.trim()) // 202 has no body
                 }
             }
-        } catch (e: java.io.IOException) {
+        } catch (e: Throwable) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            // Any failure (I/O, oversized event, parser bug) fails the request instead of crashing the process.
             if (requestId != null && !call.isCanceled()) {
                 incoming.trySend(
                     buildJsonObject {
@@ -228,16 +236,23 @@ internal class StreamableHttpTransport(
         }
     }
 
-    private fun requestIdOf(message: String): JsonElement? = runCatching {
-        json.parseToJsonElement(message).jsonObject["id"]?.takeIf { it !is JsonNull }
-    }.getOrNull()
-
     override fun close() {
         activeCalls.forEach { runCatching { it.cancel() } }
         scope.cancel()
         incoming.close()
     }
 }
+
+private val requestIdJson = Json { ignoreUnknownKeys = true }
+
+/**
+ * The id of a message we send that expects an answer: only messages with a `method` count, so
+ * a response we send (for example a ping reply carrying the server's id) never yields an id.
+ */
+internal fun requestIdOf(message: String): JsonElement? = runCatching {
+    val obj = requestIdJson.parseToJsonElement(message).jsonObject
+    if (obj["method"] == null) null else obj["id"]?.takeIf { it !is JsonNull }
+}.getOrNull()
 
 // ---------------------------------------------------------------------------
 // HTTP+SSE (the deprecated 2024-11-05 transport, still widely served)

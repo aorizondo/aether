@@ -201,6 +201,53 @@ class McpEventWatcherTest {
     }
 
     @Test
+    fun `an authorization failure ends the watch instead of retrying`() {
+        assertEquals(ErrorAction.END, EventWatchRules.classify(McpAuthRequiredException(null, "auth")))
+    }
+
+    @Test
+    fun `a buffer overflow reopens from the last delivered cursor and loses nothing`() = runBlocking {
+        val total = 150
+        val seenParams = mutableListOf<JsonObject>()
+        var opens = 0
+        val opener = object : EventStreamOpener {
+            override suspend fun open(params: JsonObject, onNotification: (EventNotification) -> Unit) {
+                seenParams += params
+                // Bursts that do not yield: far more than the buffer holds.
+                val from = if (opens++ == 0) 0 else params["cursor"]!!.toString().trim('"').removePrefix("c").toInt()
+                if (from >= total) throw EventsUnavailableException("done")
+                for (i in from + 1..total) onNotification(event("e$i", "c$i"))
+            }
+            override suspend fun relist() {}
+        }
+        val updates = McpEventWatcher(spec, opener, { 0.0 }, { }).follow(EventPosition()).toList()
+        val events = updates.filterIsInstance<EventUpdate.Event>()
+        assertEquals((1..total).map { "e$it" }, events.map { it.event.eventId })
+        assertTrue(events.none { it.event.truncated })
+        assertTrue(opens >= 3)
+        assertNull(seenParams[0]["cursor"])
+        assertTrue(seenParams[1]["cursor"] != null)
+    }
+
+    @Test
+    fun `an overflow without a cursor to replay from flags the next event truncated`() = runBlocking {
+        var opens = 0
+        val opener = object : EventStreamOpener {
+            override suspend fun open(params: JsonObject, onNotification: (EventNotification) -> Unit) {
+                when (opens++) {
+                    0 -> for (i in 1..200) onNotification(event("e$i", null))
+                    1 -> onNotification(event("after", null))
+                    else -> throw EventsUnavailableException("done")
+                }
+            }
+            override suspend fun relist() {}
+        }
+        val updates = McpEventWatcher(spec, opener, { 0.0 }, { }).follow(EventPosition()).toList()
+        val after = updates.filterIsInstance<EventUpdate.Event>().first { it.event.eventId == "after" }
+        assertTrue(after.event.truncated)
+    }
+
+    @Test
     fun `duplicate events across reconnects are delivered once`() = runBlocking {
         val opener = ScriptedOpener(
             listOf(
