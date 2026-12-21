@@ -15,9 +15,9 @@ object CodeScan {
         val lexer = Lexer(code)
         lexer.run(inTemplate = false)
         val tokens = lexer.tokens
-        if (lexer.escapedIdentifier) errors.add("unicode escapes in identifiers are not allowed")
         val paths = LinkedHashSet<String>()
         val errors = LinkedHashSet<String>()
+        if (lexer.escapedIdentifier) errors.add("unicode escapes in identifiers are not allowed")
         for (i in tokens.indices) {
             val tok = tokens[i]
             if (tok.kind != Kind.IDENT) continue
