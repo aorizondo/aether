@@ -45,9 +45,12 @@ names exactly what runs, 32-bit support, tool-call MCP connections.
    `UnattendedRun(approvalTimeoutMs = 15 min)`; an approval or question nobody
    answers in time counts as a denial / "no answer".
 5. Effective permission mode = the stricter of the app setting and the
-   automation's `permissionMode`. Plugin-declared and event-triggered
-   automations default to at most `CONFIRM_RISKY`; the user can change it when
-   approving. Strictness order: CONFIRM_ALL > CONFIRM_RISKY > FULL_AUTO > FULL_ACCESS.
+   automation's `permissionMode` (`unattendedPermissionMode`). A plugin-declared
+   or event-triggered automation without a mode of its own gets
+   `CONFIRM_RISKY` as that mode; the user can change it when approving. The
+   same function serves wakes, headless code, shell actions and the legacy run
+   loop. Strictness order: CONFIRM_ALL > CONFIRM_RISKY > FULL_AUTO > FULL_ACCESS;
+   an unknown name counts as CONFIRM_ALL.
 6. MCP Events run only on dedicated listener connections that speak protocol
    2026-07-28 (no initialize; `_meta` on every request; `server/discover`).
    Tool-call connections keep today's legacy initialize unchanged. Legacy-only
@@ -84,7 +87,8 @@ Trigger:
   ranges, `/step`, month names JAN-DEC, day names SUN-SAT, day-of-week 0-7
   (0 and 7 are Sunday), Vixie OR when both day fields are restricted. `tz` is
   an IANA zone; default is the device zone. DST gaps shift forward, overlaps
-  take the earlier offset; the next-fire search is capped at 366 days.
+  take the earlier offset; the next-fire search is capped at 366 days. A cron
+  that fires less than 15 minutes apart is rejected (`cronTooFrequent`).
 
 Action:
 
@@ -106,7 +110,10 @@ Action:
 - `shell` runs a fixed command in the app Linux environment (timeout default
   2 min, max 10 min). `lastOutput` = `Exit code: N` + output (32 KiB). If
   `prompt` is set and the exit code is 0, the agent is woken with the prompt
-  and the fenced output: this is the shell form of a condition check.
+  and the fenced output (capped at 8 KiB): this is the shell form of a
+  condition check, so a non-zero exit with a prompt means "not now", not a
+  failure. The command goes through `ShellPolicy` unless the effective
+  permission mode is `FULL_ACCESS`.
 
 Optional on every automation: `expires` (instant), `timeout` (code/shell),
 `permission_mode`.
@@ -144,14 +151,19 @@ Optional on every automation: `expires` (instant), `timeout` (code/shell),
     val key: String? = null,        // plugin:<scope|global>:<plugin>:<id>
 )
 @Serializable data class AutomationApproval(val fingerprint: String, val approvedAt: Long, val summary: String = "")
-@Serializable data class PendingWake(val prompt: String, val firstAt: Long, val attempts: Int = 0)
+@Serializable data class PendingWake(
+    val prompt: String, val firstAt: Long, val attempts: Int = 0,
+    val blocks: List<String> = emptyList(),  // event blocks merged while busy
+    val dropped: Boolean = false, val manual: Boolean = false, val inFlight: Int = 0,
+)
 ```
 
 New `AutomationTask` fields (all optional/defaulted): `trigger`, `action`,
 `lifecycle`, `source`, `approval`, `state: JsonElement?`, `runCount`,
 `failures`, `expiresAt`, `lastOutcome: FireOutcome?`, `lastOutput`,
 `timeoutMs`, `permissionMode: String?` (a `PermissionMode` name),
-`pendingWake`. `nextRunAt` is reused as next due.
+`pendingWake`, `startedOccurrence`, `finishedOccurrences`, `syncPausedReason`.
+`nextRunAt` is reused as next due.
 
 - `effectiveTrigger`: `trigger` or MANUAL→MANUAL, ONCE→AT(scheduledAt),
   HOURLY→EVERY 60, DAILY→CRON "m h * * *" (device zone).
@@ -160,7 +172,9 @@ New `AutomationTask` fields (all optional/defaulted): `trigger`, `action`,
   `enabled == (lifecycle == ACTIVE)`.
 - `AutomationFingerprint.of(task)` = SHA-256 of canonical JSON of {trigger,
   action incl. tools and code, projectId, targetSessionId, permissionMode,
-  providerId, model}. Legacy tasks get an approval stamp on first load.
+  providerId, model}. Legacy tasks are stamped once (`legacyStamped`), so a
+  later decline sticks. A definition change (trigger or action) resets state,
+  run count and failures.
 - Loading: prefs key `schema = 2`; each array element decoded separately;
   undecodable elements are kept in `tasks.corrupt`, never dropped silently.
 
@@ -220,7 +234,9 @@ data class CodeSearchResult(val items: List<CodeToolEntry>, val remaining: Int, 
 data class CodeCallResult(val ok: Boolean, val output: String)
 data class CodeLimits(
     val maxCalls: Int = 50, val maxResultChars: Int = 65_536,
-    val maxOutputChars: Int = 32_768, val timeoutMs: Long = 120_000,
+    val maxOutputChars: Int = 32_768,
+    val timeoutMs: Long = 120_000,       // JavaScript time only; waiting for nested calls is not counted
+    val wallClockMs: Long = timeoutMs,   // whole run including nested calls
 )
 data class CodeRunResult(
     val ok: Boolean, val value: JsonElement?, val logs: String,
@@ -237,7 +253,9 @@ interface CodeRunner {
 ```
 
 In JS, `await tools.ns.tool(args)` resolves to the parsed JSON when the tool
-output is JSON text, else the string; a failed call rejects with an Error
+output is a JSON object or array that fits in 64 KiB (parsed through a `__j()`
+helper that falls back to the raw text when `JSON.parse` rejects it), else the
+string (longer output is cut with a note); a failed call rejects with an Error
 carrying the output.
 
 `tools/mcp/McpEventContracts.kt`:
@@ -272,22 +290,42 @@ interface McpEventSource {
   `automation-schedule-<id>` periodic work.
 - Catch-up: if now - due > max(5 min, 10% of the interval) the outcome is
   LATE; it runs once and the next due is the first slot after now.
+- Cold start keeps work that is already queued when nothing is recorded, the due
+  already passed (it runs once, LATE) or the recomputed due is the same; a
+  changed due (zone or clock change) replaces it.
 - Expiry is checked at save and at fire (EXPIRED, lifecycle DONE, work
-  cancelled).
+  cancelled). Lifecycle and approval (fingerprint) are checked again under the
+  per-automation lock, after the wait for it.
 - One run per automation (`ConcurrentHashMap<String, Mutex>` instead of the
   global mutex). Legacy prompt + `checkCommand` tasks keep today's `execute`
   loop.
-- Code and shell failures are not retried; `failures` counts them and the next
-  trigger fires as normal.
+- Delivery: PROMPT actions are at most once (`startedOccurrence` is stored right
+  before the agent run starts); CODE and SHELL are at least once (a run cut off
+  before it was recorded runs again on retry). The last 8 finished occurrences
+  are remembered, so a manual run in between cannot make a due run repeat.
+- A code or shell action that fails is not re-run by the engine: `failures`
+  counts it and the next trigger fires as normal. `AutomationWorker` returns
+  `retry` for exceptions around timer fires and queued wakes so the chain stays
+  armed.
 
 ## Wake path (`AgentWake.kt`)
 
 `AgentWaker.deliver` reuses the trust check, provider/key resolution and
 target-or-new-chat logic of `AutomationManager.execute`, starts the run with
 `onlyIfIdle = true`, `automationRunId`, `notifyOnFinish = true` and returns
-without polling. BUSY stores `pendingWake` (merging at most 3 event blocks /
-16 KiB) and queues `automation-wake-<id>` with exponential backoff from
-1 minute; after 6 hours the outcome is SKIPPED.
+without polling. A task without its own model (a code automation that sends a
+prompt) uses the app's current default model at run time.
+
+BUSY stores `pendingWake`: the automation prompt and the event blocks are kept
+separately (`blocks`), with at most 3 undelivered blocks and 16 KiB in total;
+further events set `dropped` and add a note instead. Blocks already being
+delivered (`inFlight`) no longer count toward the limit. The wake is queued as
+`automation-wake-<id>` with an explicit delay of 1 minute doubling to 1 hour
+(`WakeText.backoffMs`); after 6 hours the outcome is SKIPPED. A queued wake is
+dropped when the automation is unapproved (PENDING_APPROVAL or changed
+fingerprint), paused (unless a manual run queued it) or expired (EXPIRED); a
+finished (DONE) automation still delivers it. A wake that fails or is blocked
+records FAILED and counts a failure.
 
 ## MCP Events
 
@@ -297,8 +335,14 @@ without polling. BUSY stores `pendingWake` (merging at most 3 event blocks /
   `{extensions: {"io.modelcontextprotocol/events": {}}}`, clientInfo; headers
   `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`; retry once on -32022),
   `McpEraProbe` (single seam for version negotiation; `server/discover`
-  first; 401/403/5xx/timeouts are not era evidence; verdict cached 24 h per
-  config hash), `McpEventWatcher`, `EventWatchStore`.
+  first; verdict cached 24 h per config hash), `McpEventWatcher`,
+  `EventWatchStore`. Probe rules: over HTTP only 400/404/405, or a 2xx with a
+  non-modern JSON-RPC error, means legacy; 401/403/5xx and network errors are
+  not evidence and are never cached. Over stdio only a JSON-RPC error, or the
+  process exiting after it wrote JSON-RPC output, means legacy; a timeout or
+  startup failure is no evidence (a slow `npx` or proot start must not look
+  legacy). The stdio probe waits 45 s (HTTP 15 s). After 3 consecutive timed-out
+  probes the server is taken for legacy, cached for 1 h instead of 24 h.
 - `McpConnection` / `McpTransport` fixes: notifications go to an
   `onNotification` callback; `ping` gets `{}` and other server requests
   -32601; the reader end marks the connection DEAD and fails pending
@@ -309,15 +353,28 @@ without polling. BUSY stores `pendingWake` (merging at most 3 event blocks /
   last 100 event ids; cursor > 4096 chars ends the watch; backoff 1 s to 30 s
   with full jitter, reset only by `active`; silence timeout 3 x heartbeatMs
   (90 s before a grant); `maxAgeMs = 3_600_000` when reopening with a cursor;
-  -32023/-32026 re-list once then end; -32024 ends; -32025 backs off.
+  -32023/-32026 re-list once then end; -32024, -32602, -32021 and -32020 end;
+  -32025 backs off. A failed authorization, an unavailable events extension and
+  an event larger than 4 MiB (`MAX_MESSAGE_BYTES`) also end the watch. A full
+  64-message buffer closes the stream and reopens it from the last delivered
+  cursor (without a cursor, the next event is flagged truncated).
   Delivery is at least once: events are handled in order per watch and the
   cursor is saved after the action finishes.
-- Listeners only for servers the tool path would also run (same enable check
-  and workspace trust as `McpManager.activeTools`).
+- Listeners only for global, enabled servers (the same enable check as
+  `McpManager.activeTools`); workspace servers and legacy-SSE servers offer no
+  events. A listener connection is reference-counted per server (watches and
+  listings); at zero it is closed. A 401 forces one token refresh and one retry,
+  then records the auth failure and ends the watch.
+- `EventWatchController.endedWatches` keeps ended watches; one restarts when no
+  automation uses it and one does again, or when its server's config or auth
+  state changes (from its saved position).
 - `EventListenerService` (specialUse foreground, opt-in setting) keeps watches
   alive in the background while at least one ACTIVE, approved EVENT
-  automation exists; without it, watches run while the app process lives.
-  `EventWatchController` starts and stops it from the repository flow.
+  automation exists; without it, watches run while the app process lives. It is
+  only started from outside (`EventWatchController` calls `start()` when
+  `serviceWanted` becomes true) and stops itself after `startForeground` once
+  the controller reports `serviceWanted == false`; the controller never stops
+  it directly.
 
 ## Code Mode (`codemode/`)
 
@@ -329,25 +386,47 @@ without polling. BUSY stores `pendingWake` (merging at most 3 event blocks /
 - `CodeModeSearch` ranks catalog entries by name, namespace, description and
   parameter names; `search(q | {query, namespace, limit, offset})` returns
   `{items: [{path, description, signature}], remaining, next}`.
-- `CodeScan` strips strings and comments, collects `tools.a.b(` and
-  `tools["a"].b(` paths, and rejects `import`, `require(`, `eval(`,
-  `Function(`, computed `tools[x]` and `tools` used as a value.
+- `CodeScan` is advisory, not a security boundary: it lexes the code, collects
+  `tools.a.b(` and `tools["a"].b(` paths, and rejects `import`, `require(`,
+  `eval(`, `Function(`, computed `tools[x]`, `tools` used as a value,
+  `globalThis`, `this.tools`, the internal `__call`/`__tree`/`__pump`/`__resume`/
+  `__S` helpers and unicode escapes in identifiers. The enforcement point for
+  unattended code is `HeadlessToolHost.call`, which checks the canonical path of
+  every call against the approved `action.tools`.
 - `JsSandboxProvider`: one shared `JavaScriptSandbox` connection (also used by
-  `PluginHooks`), feature checks, an isolate per execution (32 MiB heap,
-  256 KiB max evaluation return size).
+  `PluginHooks`), feature checks, an isolate per execution (32 MiB heap; a
+  512 KiB max evaluation return size, set only when the sandbox supports
+  `EVALUATE_WITHOUT_TRANSACTION_LIMIT`).
 - `CodeModeRuntime` pump: a prelude defines an outbox and resolvers; `tools`
   is a proxy-free object tree whose functions call `__call(path, args)`;
-  `console` writes to a 32 KiB log; the program is
-  `(async () => { "use strict"; const input = ...; CODE })()`; `__pump()`
-  resolves to `{calls}` or `{done}`; Kotlin runs the calls in order and calls
-  `__resume(<json>)` until done. All strings are injected as JSON literals.
-  Limits: 50 calls, 64 KiB per result, 32 KiB output, 120 s wall time.
+  `console` writes to a 32 KiB log. `input` is declared with `JSON.parse` in an
+  outer function and the user code runs in a nested strict async function, so it
+  may redeclare `state`, `now` or `input`. `__pump()` resolves to `{calls}` or
+  `{done}`; Kotlin runs the calls in order and calls `__resume(<json>)` until
+  done. All strings are injected as JSON literals. Calls still queued when the
+  program returns are run and their results dropped.
+  Limits: 50 calls, 64 KiB per result, 32 KiB output, about 100,000 characters
+  for one call's arguments, the returned value and one pump batch, code up to
+  100,000 characters, input up to 128 KiB (an oversized `event.data` is replaced
+  by `{truncated: true, preview}` with 8 KiB of text).
+  Time: 120 s of JavaScript time, where the time nested calls spend running or
+  waiting for approval does not count, plus an overall wall clock: 15 minutes
+  for `execute` in agent runs (`CodeModeSession.INTERACTIVE_WALL_MS`); a
+  headless code action uses its own timeout (default 120 s) as the wall clock.
+  A JavaScript error, timeout or cancellation closes only that run's isolate;
+  the shared sandbox is reset only when it died (`SandboxDeadException`).
+- Self-test: a one-time round-trip program. Only definite verdicts (a missing
+  WebView feature, a wrong result) are kept for the process; a transient failure
+  is retried with a backoff of 5 s doubling to 10 min, at most 5 times per
+  process, then Code Mode stays off until restart.
 - `ExecuteTool` (`execute`, args `{code}`, read-only so Plan mode offers it) is
   intercepted in `AgentEngine.performWithPermission` next to `task`. Nested
   calls go through `executeWithPermission` with ids `<callId>~<n>` and an
   event wrapper that drops `ToolMessageCommitted`, so hooks, approvals,
   redaction and the Plan-mode block all apply. Nested `execute`, `task` and
-  `ask_user` are rejected.
+  `ask_user` are rejected. `execute` itself goes through `RecoveryLedger` like
+  a write (its nested calls may write, so an interrupted one is not repeated
+  automatically), and a plugin hook's "ask" applies to the program as a whole.
 - Settings: `codeModeEnabled` (default true) and `eventListenerServiceEnabled`
   (default false), following the `subagentsEnabled` pattern.
 
@@ -355,9 +434,14 @@ without polling. BUSY stores `pendingWake` (merging at most 3 event blocks /
 
 Headless registry = `ToolRegistry.default` + MCP active tools for the
 automation's workspace. Only `action.tools` paths may be called. A
-`ConfigToolPolicy` "ask" counts as deny. If workspace plugins have
-`tool.before` hooks and no `ConfigRunContext` can be built headless, the run
-fails closed. Output goes through `SecretRedactor`.
+`ConfigToolPolicy` "ask" counts as deny. A plugin `tool.before` hook cannot run
+headless, so a call fails closed when one is declared. Output goes through
+`SecretRedactor` and is capped at 64 KiB per call. The mode is
+`unattendedPermissionMode`; shell tools go through `ShellPolicy` unless it is
+`FULL_ACCESS`. Never callable headless: `execute`, `task`, `ask_user`,
+`app_settings_change`, `app_plugins`, `automation_create`, package and SDK
+installs, and tools whose approval is always interactive. The workspace must
+have no pending MCP trust items, or the run is BLOCKED.
 
 ## Plugin automations
 
@@ -375,23 +459,52 @@ fails closed. Output goes through `SecretRedactor`.
   `PluginAdapter`, listed in the install preview, and part of the plugin trust
   hash. `codeFile` must stay inside the bundle (covered by the digest).
 - `PluginAutomationSync` runs on every configuration revision and upserts by
-  key `plugin:<scope|global>:<plugin>:<id>`. New or changed (fingerprint)
-  automations are PENDING_APPROVAL; a disabled or removed plugin's
-  automations are deleted. Global plugins ask for workspace and model in the
-  approval sheet; project plugins bind to their project.
+  key `plugin:<scope|global>:<plugin>:<id>`. A plugin automation cannot use an
+  `at` trigger; a code file is capped at 64 KiB and scanned by `CodeScan`.
+  New or changed definitions (trigger, action and expiry; the user's project,
+  model and mode are not part of the comparison) are PENDING_APPROVAL; an
+  unchanged one keeps the user's choice, including a decline. Pending plugin
+  automations save without a model: `approve()` fills one from the default
+  model, or requires one, for prompt and shell-with-prompt actions; a code action
+  may have none and then uses the default model at run time (the approval sheet
+  says so, "Default model at run time"). `approve()` refuses a definition that
+  changed since the sheet was shown (`AutomationChangedException`).
+- Errors are per automation: one that fails to build gets an entry in
+  `problems` (shown in the Automations screen under "Plugin automation
+  problems"), and an already stored one is paused (`syncPausedReason`) so it
+  cannot keep running with its old approval; it returns to approval when it
+  builds again. A plugin whose files cannot be read keeps its stored
+  automations as they are and reports a problem for the whole plugin.
+- Prune: automations of a plugin that was removed or switched off in its scope
+  are deleted. A project install wins over a global one of the same name inside
+  that project. A global plugin's automations bound to a project where it is
+  switched off are paused ("Not active in this project."); with a project that
+  cannot be read right now, only the automations bound to it are kept. Global
+  plugins ask for workspace and model in the approval sheet; project plugins
+  bind to their project.
 
 ## Tools and UI
 
 - `automation_create` accepts `trigger`, `action`, `expires`,
-  `timeout_seconds`, `permission_mode` (legacy params still work); the
-  approval preview names the trigger, action type, code (first 2 KB plus the
-  tool list) or command, and the permission mode. `automation_list` shows
-  trigger, action, lifecycle and last outcome. `automation_manage` adds
-  `run_now`; the agent can never approve plugin automations.
+  `timeout_seconds` (1 to 600), `permission_mode` (legacy params still work).
+  The approval card shows the trigger, action type, permission mode, expiry and
+  timeout, then everything that will run in full: the prompt, the shell command
+  and wake prompt, or the code, its `args` and the tool list. Input too long to
+  review is rejected instead of cut: prompt 8 KiB, command 4 KiB, code 16 KiB,
+  code args 4 KiB (`AutomationTools.kt`). Automation approvals, and any
+  approval whose preview or arguments exceed 2,000 characters
+  (`NotificationActionReceiver.needsAppReview`), cannot be approved from a
+  notification or Telegram: only Deny is offered, with "Review this in the app".
+  `automation_list` shows trigger, action, lifecycle and last outcome.
+  `automation_manage` adds `run_now`; the agent can never approve plugin
+  automations.
 - `list_mcp_events {server}` (read-only).
 - Automations screen: trigger/action/outcome chips, a pending-approval section
-  with an approval sheet, pause/resume/delete/run now. The schedule sheet adds
-  "every" and "cron".
+  with an approval sheet, a "Plugin automation problems" section,
+  pause/resume/delete/run now. The schedule sheet adds "every" and "cron".
+- Unanswered approvals and questions in unattended runs time out after 15 min
+  (`RunManager` sets `UnattendedRun`; `AgentEngine.awaitAnswer`), and their
+  cards are closed.
 
 ## Known limitations
 
@@ -400,4 +513,8 @@ fails closed. Output goes through `SecretRedactor`.
 - Event argument checks against `inputSchema` are partial; `x-mcp-header`
   arguments and `notifications/events/list_changed` are not supported yet.
 - MCP Events is a beta extension of protocol 2026-07-28.
-- Code Mode needs a WebView with JavaScriptSandbox PROMISE_RETURN support.
+- Code Mode needs a WebView with JavaScriptSandbox PROMISE_RETURN,
+  ISOLATE_TERMINATION and MAX_HEAP_SIZE support.
+- Not tested on a device yet.
+- The new strings are translated only into Spanish and Russian (#9).
+- MCP Events gaps are tracked in #8 (see the argument and header gaps above).
