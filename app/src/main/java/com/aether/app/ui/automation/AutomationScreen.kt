@@ -118,9 +118,21 @@ fun AutomationScreen(
         }
     }
 
-    fun act(action: () -> Unit) {
-        runCatching(action).onFailure { error = it.message ?: uiContext.getString(R.string.ui_something_went_wrong) }
+    val actScope = androidx.compose.runtime.rememberCoroutineScope()
+    // Engine calls touch storage and the scheduler: run them off the main thread and show a failure instead of crashing.
+    fun act(onDone: () -> Unit = {}, action: () -> Unit) {
+        actScope.launch {
+            try {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { action() }
+                onDone()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                error = e.message ?: uiContext.getString(R.string.ui_something_went_wrong)
+            }
+        }
     }
+    val pluginProblems by container.pluginAutomations.problems.collectAsStateWithLifecycle()
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surface,
@@ -244,6 +256,18 @@ fun AutomationScreen(
                             PendingApprovalCard(task, onReview = { reviewId = task.id })
                         }
                     }
+                    if (pluginProblems.isNotEmpty()) {
+                        item(key = "plugin-problems") {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(uiContext.getString(R.string.automation_section_plugin_problems), style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold)
+                                pluginProblems.entries.sortedBy { it.key }.forEach { (key, reason) ->
+                                    Text("${key.removePrefix("plugin:")}: $reason", style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                    }
                     items(tasks.filter { it.effectiveLifecycle != AutomationLifecycle.PENDING_APPROVAL }, key = { it.id }) { task ->
                         AutomationTaskCard(
                             task = task.copy(projectName = projects.firstOrNull { it.id == task.projectId }?.name ?: task.projectName),
@@ -286,12 +310,11 @@ fun AutomationScreen(
             onDismiss = { showEditor = false },
             onDelete = editing?.let { task ->
                 {
-                    act { manager.delete(task.id) }
-                    showEditor = false
+                    act(onDone = { showEditor = false }) { manager.delete(task.id) }
                 }
             },
             onSave = { title, prompt, checkCommand, schedule, scheduledAt, hour, minute, providerId, model ->
-                act {
+                act(onDone = { showEditor = false }) {
                     val base = editing ?: AutomationTask(
                         title = title,
                         prompt = prompt,
@@ -312,7 +335,6 @@ fun AutomationScreen(
                             enabled = true,
                         ),
                     )
-                    showEditor = false
                 }
             },
         )

@@ -47,4 +47,8 @@
     <string name="automation_every_hint">At least 15 minutes.</string>
     <string name="automation_cron_label">Cron expression</string>
     <string name="automation_cron_hint">Five fields: minute hour day-of-month month day-of-week, for example 0 9 * * 1-5.</string>
+    <string name="automation_approval_changed">The automation changed after you opened it. The new version is shown; review it again.</string>
+    <string name="automation_approval_args">Arguments</string>
+    <string name="automation_approval_no_args">No arguments</string>
+    <string name="automation_section_plugin_problems">Plugin automation problems</string>
 </resources>

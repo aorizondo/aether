@@ -43,6 +43,7 @@ import com.aether.app.automation.TriggerType
 import com.aether.app.automation.effectiveAction
 import com.aether.app.automation.effectiveLifecycle
 import com.aether.app.automation.effectiveTrigger
+import com.aether.app.automation.needsModel
 import com.aether.app.ui.common.Button
 import com.aether.app.ui.common.OutlinedButton
 import com.aether.app.ui.common.TextButton
@@ -82,8 +83,8 @@ internal fun AutomationApprovalSheet(container: AppContainer, task: AutomationTa
     val project = projects.firstOrNull { it.id == projectId }
     val projectName = project?.name ?: task.projectName
     val modelReady = !providerId.isNullOrBlank() && !model.isNullOrBlank()
-    // Only an action that wakes the agent needs a model; code and a shell command without a wake prompt never do.
-    val needsModel = action.type == ActionType.PROMPT || (action.type == ActionType.SHELL && !action.prompt.isNullOrBlank())
+    // Only an action that wakes the agent needs a model, whatever the scope; code and a shell command without a wake prompt never do.
+    val needsModel = task.needsModel()
     val canApprove = pending && !busy && projectId.isNotBlank() && (!needsModel || modelReady)
     // What is on screen. The approval only applies if the stored automation still matches it.
     val shownFingerprint = remember(task) { AutomationFingerprint.of(task) }

@@ -47,4 +47,8 @@
     <string name="automation_every_hint">Не менее 15 минут.</string>
     <string name="automation_cron_label">Выражение cron</string>
     <string name="automation_cron_hint">Пять полей: минута час день-месяца месяц день-недели, например 0 9 * * 1-5.</string>
+    <string name="automation_approval_changed">Автоматизация изменилась после открытия. Показана новая версия; проверьте её ещё раз.</string>
+    <string name="automation_approval_args">Аргументы</string>
+    <string name="automation_approval_no_args">Без аргументов</string>
+    <string name="automation_section_plugin_problems">Проблемы автоматизаций плагинов</string>
 </resources>

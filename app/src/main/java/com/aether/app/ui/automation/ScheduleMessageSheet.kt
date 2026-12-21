@@ -80,8 +80,8 @@ internal fun ScheduleMessageSheet(
     var sessionId by rememberSaveable(initial?.id) { mutableStateOf(initial?.targetSessionId) }
     var providerId by rememberSaveable(initial?.id) { mutableStateOf(initial?.providerId) }
     var model by rememberSaveable(initial?.id) { mutableStateOf(initial?.model) }
-    var schedule by rememberSaveable(initial?.id) { mutableStateOf(initial?.schedule ?: AutomationSchedule.ONCE) }
-    var at by rememberSaveable(initial?.id) { mutableLongStateOf(initial?.scheduledAt ?: initial?.nextRunAt ?: ZonedDateTime.now().plusHours(1).withSecond(0).withNano(0).toInstant().toEpochMilli()) }
+    var schedule by rememberSaveable(initial?.id) { mutableStateOf(if (initial?.trigger?.type == TriggerType.AT) AutomationSchedule.ONCE else initial?.schedule ?: AutomationSchedule.ONCE) }
+    var at by rememberSaveable(initial?.id) { mutableLongStateOf(initial?.scheduledAt ?: initial?.trigger?.takeIf { it.type == TriggerType.AT }?.at ?: initial?.nextRunAt ?: ZonedDateTime.now().plusHours(1).withSecond(0).withNano(0).toInstant().toEpochMilli()) }
     var unmetered by rememberSaveable(initial?.id) { mutableStateOf(initial?.unmeteredOnly ?: preferences.getBoolean("unmetered", false)) }
     // "" keeps the classic options; "every", "cron" and "event" are trigger based. An event trigger is kept as it is.
     var repeatKind by rememberSaveable(initial?.id) {
