@@ -32,14 +32,13 @@ class CodeModeRuntime(context: Context) : CodeRunner {
     private var selfTestVerdict: String? = null
     private var transientFailure: String? = null
     private var transientAtNs = 0L
+    private var transientAttempts = 0
 
     override suspend fun run(code: String, input: JsonObject, host: CodeToolHost, limits: CodeLimits): CodeRunResult {
         if (code.isBlank()) return failure("No code was given.", 0)
         if (code.length > CodeModeProtocol.CODE_MAX_CHARS) return failure("The code is too long (limit ${CodeModeProtocol.CODE_MAX_CHARS} characters).", 0)
-        val inputChars = input.toString().length
-        if (inputChars > CodeModeProtocol.INPUT_MAX_CHARS) {
-            return failure("The input is too large (${inputChars} characters, limit ${CodeModeProtocol.INPUT_MAX_CHARS}).", 0)
-        }
+        val fitted = CodeModeProtocol.fitInput(input)
+            ?: return failure("The input is too large (limit ${CodeModeProtocol.INPUT_MAX_CHARS} characters even without the event data).", 0)
         val scan = CodeScan.scan(code)
         if (scan.errors.isNotEmpty()) return failure("The code was not run: ${scan.errors.joinToString("; ")}.", 0)
         val isolate = try { provider.newIsolate(HEAP_BYTES) }
@@ -47,14 +46,14 @@ class CodeModeRuntime(context: Context) : CodeRunner {
         val counter = IntArray(1)
         var failed: Throwable? = null
         try {
-            return withTimeoutOrNull(limits.wallClockMs) { drive(isolate, code, input, host, limits, counter) }
+            return withTimeoutOrNull(limits.wallClockMs) { drive(isolate, code, fitted, host, limits, counter) }
                 ?: failure("The program ran longer than ${limits.wallClockMs / 1000} seconds overall and was stopped.", counter[0])
         } catch (e: JsTimeBudgetExceeded) {
             return failure("The program used more than ${limits.timeoutMs / 1000} seconds of JavaScript time and was stopped.", counter[0])
         } catch (e: CancellationException) {
             throw e
         } catch (e: MemoryLimitExceededException) {
-            failed = e
+            // Only this isolate is closed; the sandbox is reset only when it is dead.
             return failure("The program used too much memory (limit ${HEAP_BYTES / (1024 * 1024)} MiB) and was stopped.", counter[0])
         } catch (e: SandboxDeadException) {
             failed = e
@@ -150,11 +149,14 @@ class CodeModeRuntime(context: Context) : CodeRunner {
      * Runs a tiny program that calls a fake tool and `search`, and checks the round trip.
      * Returns null when Code Mode works on this device, else a short reason. Definite verdicts
      * (missing WebView feature, wrong round-trip result) are kept for the process; a transient
-     * failure (for example a slow WebView start) is not, and is only retried after a short backoff.
+     * failure (for example a slow WebView start) is not, and is retried with exponential backoff (5 s doubling to 10 min) at most 5 times, then Code Mode stays off until restart.
      */
     suspend fun selfTest(): String? = selfTestLock.withLock {
         if (selfTestDone) return@withLock selfTestVerdict
-        transientFailure?.let { if (System.nanoTime() - transientAtNs < RETRY_BACKOFF_NS) return@withLock it }
+        transientFailure?.let {
+            val backoff = minOf(RETRY_BACKOFF_NS shl (transientAttempts - 1).coerceIn(0, 20), MAX_BACKOFF_NS)
+            if (transientAttempts >= MAX_TRANSIENT_ATTEMPTS || System.nanoTime() - transientAtNs < backoff) return@withLock it
+        }
         val outcome = try { checkRoundTrip() }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { SelfTestOutcome("Code Mode self-test failed: ${e.message ?: e.javaClass.simpleName}", definite = false) }
@@ -164,6 +166,7 @@ class CodeModeRuntime(context: Context) : CodeRunner {
             transientFailure = null
         } else {
             transientFailure = outcome.reason
+            transientAttempts++
             transientAtNs = System.nanoTime()
         }
         outcome.reason
@@ -203,6 +206,9 @@ class CodeModeRuntime(context: Context) : CodeRunner {
         const val HEAP_BYTES = 32L * 1024 * 1024
         private const val MAX_SEARCHES = 200
         private const val RETRY_BACKOFF_NS = 5_000_000_000L
+        private const val MAX_BACKOFF_NS = 600_000_000_000L
+        /** After this many transient failures Code Mode stays off until the app restarts. */
+        private const val MAX_TRANSIENT_ATTEMPTS = 5
 
         @Volatile private var instance: CodeModeRuntime? = null
 

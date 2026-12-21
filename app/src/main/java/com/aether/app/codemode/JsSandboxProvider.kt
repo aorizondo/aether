@@ -68,7 +68,7 @@ class JsSandboxProvider private constructor(context: Context) {
     }
 
     /**
-     * Closes [isolate]. When [error] says the whole sandbox died or ran out of memory, also closes the
+     * Closes [isolate]. When [error] says the whole sandbox died, also closes the
      * sandbox that isolate belonged to, so the next call reconnects. Ordinary JavaScript errors, timeouts
      * and cancellations close only the isolate: the sandbox is shared with every other JavaScript user.
      */
@@ -116,11 +116,11 @@ class JsSandboxProvider private constructor(context: Context) {
     companion object {
         private const val CONNECT_TIMEOUT_MS = 5_000L
         /** Cap on one evaluation's result when the engine lifts the Binder limit. */
-        private const val MAX_RETURN_BYTES = 256 * 1024
+        private const val MAX_RETURN_BYTES = 512 * 1024
 
-        /** True for the failures that mean the sandbox process is gone or unusable. */
+        /** True only when the sandbox process is gone. A memory-limit failure closes just the isolate. */
         internal fun isSandboxFatal(error: Throwable?): Boolean =
-            error is androidx.javascriptengine.SandboxDeadException || error is androidx.javascriptengine.MemoryLimitExceededException
+            error is androidx.javascriptengine.SandboxDeadException
         private val REQUIRED_FEATURES = listOf(
             JavaScriptSandbox.JS_FEATURE_PROMISE_RETURN,
             JavaScriptSandbox.JS_FEATURE_ISOLATE_TERMINATION,

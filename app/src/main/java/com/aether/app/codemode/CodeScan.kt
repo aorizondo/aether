@@ -15,11 +15,11 @@ object CodeScan {
         val lexer = Lexer(code)
         lexer.run(inTemplate = false)
         val tokens = lexer.tokens
+        if (lexer.escapedIdentifier) errors.add("unicode escapes in identifiers are not allowed")
         val paths = LinkedHashSet<String>()
         val errors = LinkedHashSet<String>()
         for (i in tokens.indices) {
             val tok = tokens[i]
-            if (tok.kind == Kind.PUNCT && tok.text == "\\") errors.add("unicode escapes in identifiers are not allowed")
             if (tok.kind != Kind.IDENT) continue
             val prev = tokens.getOrNull(i - 1)
             val next = tokens.getOrNull(i + 1)
@@ -83,6 +83,8 @@ object CodeScan {
 
     private class Tok(val kind: Kind, val text: String)
 
+    private val ESCAPE = Regex("""\\u(?:[0-9a-fA-F]{4}|\{[0-9a-fA-F]+\})""")
+
     private val regexKeywords = setOf(
         "return", "typeof", "case", "in", "of", "delete", "void", "throw", "new", "instanceof",
         "do", "else", "yield", "await",
@@ -91,6 +93,8 @@ object CodeScan {
     /** Tokenizer that drops comments and keeps string contents out of the identifier stream. */
     private class Lexer(private val s: String) {
         val tokens = ArrayList<Tok>()
+        /** A unicode escape sits next to identifier characters outside strings, regexes and comments. */
+        var escapedIdentifier = false
         private var pos = 0
 
         fun run(inTemplate: Boolean) {
@@ -113,6 +117,7 @@ object CodeScan {
                         tokens.add(Tok(Kind.IDENT, s.substring(begin, pos)))
                     }
                     else -> {
+                        if (c == '\\') checkEscape()
                         if (inTemplate) {
                             if (c == '{') depth++
                             if (c == '}') {
@@ -127,6 +132,13 @@ object CodeScan {
                     }
                 }
             }
+        }
+
+        private fun checkEscape() {
+            val m = ESCAPE.matchAt(s, pos) ?: return
+            val before = s.getOrNull(pos - 1)
+            val after = s.getOrNull(pos + m.value.length)
+            if ((before != null && isIdentChar(before)) || (after != null && isIdentChar(after))) escapedIdentifier = true
         }
 
         private fun isIdentChar(c: Char) = c.isLetterOrDigit() || c == '_' || c == '$'

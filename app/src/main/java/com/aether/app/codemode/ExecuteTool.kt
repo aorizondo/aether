@@ -23,7 +23,7 @@ class ExecuteTool(val session: CodeModeSession? = null) : Tool {
             "Use `search(\"query\")` or `search({query, namespace, limit, offset})` to find tools and their exact signatures. " +
             "Use `return` to give back a value (it must be JSON serializable); console.log output is included in the result. " +
             "Combine several calls and filter large results inside the code so only what you need comes back. " +
-            "Limits: ${CodeLimits().maxCalls} tool calls, ${CodeLimits().maxOutputChars / 1024} KiB of output, ${CodeLimits().timeoutMs / 1000} s of JavaScript time (waiting for approvals does not count; ${CodeModeSession.INTERACTIVE_WALL_MS / 60_000} minutes overall, ${CodeLimits().wallClockMs / 1000} s overall in automations). " +
+            "Limits: ${CodeLimits().maxCalls} tool calls, ${CodeLimits().maxOutputChars / 1024} KiB of output, ${CodeLimits().timeoutMs / 1000} s of JavaScript time (waiting for approvals does not count; ${CodeModeSession.INTERACTIVE_WALL_MS / 60_000} minutes overall). " +
             "Calls started but not awaited before the program returns still run, but their results are discarded. " +
             "Every tool call inside still asks for approval like a normal call."
     override val parametersSchema: JsonObject = Schema.obj(

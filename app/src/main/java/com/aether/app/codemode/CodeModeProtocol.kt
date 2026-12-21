@@ -32,12 +32,30 @@ internal object CodeModeProtocol {
     const val VALUE_MAX_CHARS = 100_000
     /** Cap on the calls sent in one pump message. */
     const val BATCH_MAX_CHARS = 100_000
-    /** Cap on the input JSON (event data, state) handed to a program. */
-    const val INPUT_MAX_CHARS = 64 * 1024
+    /** Cap on the input JSON (event, state) handed to a program: above the 64 KiB state limit plus the other fields. */
+    const val INPUT_MAX_CHARS = 128 * 1024
+    /** How much of an oversized event payload is kept as text. */
+    const val EVENT_PREVIEW_CHARS = 8 * 1024
     /** Longest program text accepted. */
     const val CODE_MAX_CHARS = 100_000
 
     private val parser = Json
+
+    /**
+     * The input, or a smaller one when it exceeds [INPUT_MAX_CHARS]: an oversized `event.data` becomes a
+     * marker object with a text preview. Returns null when it is still too big.
+     */
+    fun fitInput(input: JsonObject): JsonObject? {
+        if (input.toString().length <= INPUT_MAX_CHARS) return input
+        val event = input["event"] as? JsonObject ?: return null
+        val data = event["data"] ?: return null
+        val marker = JsonObject(mapOf(
+            "truncated" to JsonPrimitive(true),
+            "preview" to JsonPrimitive(data.toString().take(EVENT_PREVIEW_CHARS)),
+        ))
+        val shrunk = JsonObject(input + ("event" to JsonObject(event + ("data" to marker))))
+        return shrunk.takeIf { it.toString().length <= INPUT_MAX_CHARS }
+    }
 
     /** A JSON text as a JavaScript expression (U+2028 and U+2029 are escaped for older engines). */
     fun jsLiteral(jsonText: String): String = jsonText.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
@@ -56,6 +74,8 @@ function __kick() {
     if (w && w()) __S.waiter = null;
   });
 }
+// Tool output that kotlinx accepts but JSON.parse rejects (for example NaN) stays a string.
+function __j(t) { try { return JSON.parse(t); } catch (e) { return t; } }
 function __fmt(v) {
   if (typeof v === "string") return v;
   if (v instanceof Error) return v.name + ": " + v.message;
@@ -206,7 +226,7 @@ ${code}
         val trimmed = output.trim()
         if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
             val parsed = runCatching { parser.parseToJsonElement(trimmed) }.getOrNull()
-            if (parsed is JsonObject || parsed is JsonArray) return "JSON.parse(${stringLiteral(parsed.toString())})"
+            if (parsed is JsonObject || parsed is JsonArray) return "__j(${stringLiteral(parsed.toString())})"
         }
         return stringLiteral(output)
     }

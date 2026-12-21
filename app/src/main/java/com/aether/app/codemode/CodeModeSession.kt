@@ -53,15 +53,15 @@ class CodeModeSession(private val runtime: CodeModeRuntime? = CodeModeRuntime.sh
             override suspend fun search(query: String, namespace: String?, limit: Int, offset: Int) =
                 CodeModeSearch.search(entries, query, namespace, limit, offset)
         }
-        // Interactive runs may wait on approval cards, so only their wall clock is longer; unattended ones stay strict.
-        val limits = if (kotlin.coroutines.coroutineContext[com.aether.app.automation.UnattendedRun] == null)
-            CodeLimits(wallClockMs = INTERACTIVE_WALL_MS) else CodeLimits()
+        // Agent runs (interactive or from an automation) may wait on approvals, so they get the long wall clock;
+        // only headless code actions keep the strict one (AutomationRunner's own CodeLimits).
+        val limits = CodeLimits(wallClockMs = INTERACTIVE_WALL_MS)
         val result = engine.run(code, JsonObject(emptyMap()), host, limits)
         return ToolResult(result.ok, ExecuteTool.format(result))
     }
 
     companion object {
-        /** Wall-clock cap for an interactive execute: long enough for the user to read approval cards. */
+        /** Wall-clock cap for an execute inside an agent run: long enough for approvals (unattended runs wait up to their own timeout). */
         const val INTERACTIVE_WALL_MS = 15L * 60_000
         private val FORBIDDEN_NESTED = setOf(ExecuteTool.NAME, "task", "ask_user")
     }

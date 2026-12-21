@@ -114,4 +114,12 @@ class CodeScanTest {
         assertTrue(CodeScan.scan("const t\\u006fols = 1;").errors.isNotEmpty())
         assertTrue(CodeScan.scan("this.count = 1; const x = this.other;").errors.isEmpty())
     }
+
+    @Test
+    fun backslashInARegexMisreadAsDivisionIsAllowed() {
+        assertTrue(CodeScan.scan("if (x) /\\d/.test(y) { go(); }").errors.isEmpty())
+        assertTrue(CodeScan.scan("const ok = /\\u0041/.test(s);").errors.isEmpty())
+        assertTrue(CodeScan.scan("const t\\u006fols = 1;").errors.isNotEmpty())
+        assertTrue(CodeScan.scan("const \\u0074ools = 1;").errors.isNotEmpty())
+    }
 }
