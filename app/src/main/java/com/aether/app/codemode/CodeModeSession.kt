@@ -21,7 +21,8 @@ class CodeModeSession(private val runtime: CodeModeRuntime? = CodeModeRuntime.sh
     suspend fun plan(enabled: Boolean, schemas: List<ToolSchema>, readOnly: (String) -> Boolean): CodeModeSplit? {
         if (!enabled || runtime == null) return null
         val split = CodeModeCatalog.split(schemas, readOnly) ?: return null
-        val usable = ready ?: (runtime.selfTest() == null).also { ready = it }
+        // Only a pass is remembered here; the runtime caches definite failures and backs off after transient ones.
+        val usable = ready == true || (runtime.selfTest() == null).also { if (it) ready = true }
         if (!usable) return null
         catalog = split.entries
         return split
@@ -52,11 +53,16 @@ class CodeModeSession(private val runtime: CodeModeRuntime? = CodeModeRuntime.sh
             override suspend fun search(query: String, namespace: String?, limit: Int, offset: Int) =
                 CodeModeSearch.search(entries, query, namespace, limit, offset)
         }
-        val result = engine.run(code, JsonObject(emptyMap()), host, CodeLimits())
+        // Interactive runs may wait on approval cards, so only their wall clock is longer; unattended ones stay strict.
+        val limits = if (kotlin.coroutines.coroutineContext[com.aether.app.automation.UnattendedRun] == null)
+            CodeLimits(wallClockMs = INTERACTIVE_WALL_MS) else CodeLimits()
+        val result = engine.run(code, JsonObject(emptyMap()), host, limits)
         return ToolResult(result.ok, ExecuteTool.format(result))
     }
 
     companion object {
+        /** Wall-clock cap for an interactive execute: long enough for the user to read approval cards. */
+        const val INTERACTIVE_WALL_MS = 15L * 60_000
         private val FORBIDDEN_NESTED = setOf(ExecuteTool.NAME, "task", "ask_user")
     }
 }

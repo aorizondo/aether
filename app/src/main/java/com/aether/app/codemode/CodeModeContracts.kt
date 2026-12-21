@@ -15,7 +15,11 @@ data class CodeSearchResult(val items: List<CodeToolEntry>, val remaining: Int, 
 data class CodeCallResult(val ok: Boolean, val output: String)
 data class CodeLimits(
     val maxCalls: Int = 50, val maxResultChars: Int = 65_536,
-    val maxOutputChars: Int = 32_768, val timeoutMs: Long = 120_000,
+    val maxOutputChars: Int = 32_768,
+    /** Budget for JavaScript compute time; time a nested tool call spends running or waiting is not counted. */
+    val timeoutMs: Long = 120_000,
+    /** Wall-clock cap for the whole run including nested calls. Headless runs keep the default: the same as [timeoutMs]. */
+    val wallClockMs: Long = timeoutMs,
 )
 data class CodeRunResult(
     val ok: Boolean, val value: JsonElement?, val logs: String,

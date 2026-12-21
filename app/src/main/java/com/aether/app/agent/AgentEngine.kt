@@ -1557,7 +1557,8 @@ class AgentEngine(
         // A PreToolUse hook may rewrite the arguments; the rewritten call is what runs and what later hooks see.
         val call = before?.updatedInput?.let { call.copy(argumentsJson = it.toString()) } ?: call
         val ledger = kotlin.coroutines.coroutineContext[RecoveryLedger]
-        val cached = if (registry.get(call.name)?.isReadOnly == false) ledger?.result(call) else null
+        // execute is read-only but its nested calls may write, so an interrupted one is never repeated automatically.
+        val cached = if (registry.get(call.name)?.let { !it.isReadOnly || it is com.aether.app.codemode.ExecuteTool } == true) ledger?.result(call) else null
         val result = (if (before?.denied != null) ToolResult(false, "Plugin hook blocked ${call.name}: ${before.denied}") else cached ?: performWithPermission(
             call, mode, sessionAllowedTools, workspace, sessionId, turnId, agentMode,
             requestOptions, config, apiKey, registry, resolveSubagentModel, emitEvent,
@@ -1634,9 +1635,17 @@ class AgentEngine(
         what: String,
         emitEvent: suspend (AgentEvent) -> Unit,
     ): T {
-        val unattended = kotlin.coroutines.coroutineContext[com.aether.app.automation.UnattendedRun] ?: return response.await()
-        kotlinx.coroutines.withTimeoutOrNull(unattended.approvalTimeoutMs) { response.await() }?.let { return it }
-        response.complete(onTimeout)
+        val unattended = kotlin.coroutines.coroutineContext[com.aether.app.automation.UnattendedRun]
+        try {
+            if (unattended == null) return response.await()
+            kotlinx.coroutines.withTimeoutOrNull(unattended.approvalTimeoutMs) { response.await() }?.let { return it }
+        } catch (e: CancellationException) {
+            // The run (or an enclosing execute) ended while the request was open: complete it so its card closes.
+            response.complete(onTimeout)
+            throw e
+        }
+        unattended ?: return response.await()
+        if (!response.complete(onTimeout)) return response.await()
         val waited = unattended.approvalTimeoutMs.let { if (it >= 60_000L) "${it / 60_000L} min" else "${it / 1000L} s" }
         emitEvent(AgentEvent.Notice("Nobody answered $what within $waited in this unattended run, so it was treated as no answer."))
         return response.await()
@@ -1665,8 +1674,19 @@ class AgentEngine(
         val tool = registry.get(call.name)
             ?: return ToolResult(false, "Unknown tool: ${call.name}")
         // Code Mode: every nested call goes through executeWithPermission itself, so denies, plan mode and approvals apply there.
-        if (tool is com.aether.app.codemode.ExecuteTool) return runCodeMode(tool, call, mode, sessionAllowedTools, workspace, sessionId, turnId,
-            agentMode, requestOptions, config, apiKey, registry, resolveSubagentModel, emitEvent, subagentRuns)
+        if (tool is com.aether.app.codemode.ExecuteTool) {
+            // A plugin hook's ask applies to the program as a whole; allow needs nothing (execute has no prompt of its own).
+            if (hookAsk != null) {
+                val request = ApprovalRequest(call, "Plugin hook asks for approval (${hookAsk.take(300)}) · ${tool.description}",
+                    call.argumentsJson.take(400), "hook:${call.id}")
+                emitEvent(AgentEvent.ApprovalNeeded(request))
+                if (!awaitAnswer(request.response, false, "the approval for ${call.name}", emitEvent)) {
+                    return ToolResult(false, "The user declined ${call.name}.")
+                }
+            }
+            return runCodeMode(tool, call, mode, sessionAllowedTools, workspace, sessionId, turnId,
+                agentMode, requestOptions, config, apiKey, registry, resolveSubagentModel, emitEvent, subagentRuns)
+        }
         val runConfig = kotlin.coroutines.coroutineContext[com.aether.app.config.ConfigRunContext]
         val hooked = runConfig?.hooks != null && runConfig.config.plugins.isNotEmpty()
         if (runConfig?.denies(tool) == true) return ToolResult(false, "${call.name} is disabled by this Code agent's tool rules.")

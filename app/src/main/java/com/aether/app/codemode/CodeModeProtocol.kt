@@ -26,12 +26,14 @@ internal sealed interface PumpMessage {
 internal object CodeModeProtocol {
     /** The path the `search` global sends to the host; it is not a tool. */
     const val SEARCH_PATH = "__search"
-    /** Cap on one call's arguments text inside the sandbox, well under the Binder transaction limit. */
-    const val ARGS_MAX_CHARS = 200_000
+    /** Cap on one call's arguments text inside the sandbox. Binder is shared by concurrent evaluations, so caps stay small. */
+    const val ARGS_MAX_CHARS = 100_000
     /** Cap on the returned value text. */
-    const val VALUE_MAX_CHARS = 200_000
+    const val VALUE_MAX_CHARS = 100_000
     /** Cap on the calls sent in one pump message. */
-    const val BATCH_MAX_CHARS = 300_000
+    const val BATCH_MAX_CHARS = 100_000
+    /** Cap on the input JSON (event data, state) handed to a program. */
+    const val INPUT_MAX_CHARS = 64 * 1024
     /** Longest program text accepted. */
     const val CODE_MAX_CHARS = 100_000
 
@@ -165,15 +167,19 @@ function __resume(id, ok, value, block) {
 
     private val RESERVED_GLOBALS = setOf("input", "tools", "search", "console", "globalThis", "undefined", "NaN", "Infinity", "arguments", "eval")
 
-    /** The user's program wrapped so its result or error ends up in the outbox. */
+    /**
+     * The user's program wrapped so its result or error ends up in the outbox. `input` and its fields
+     * are declared in an outer function and the code runs in a nested async function, so the code may
+     * declare its own `state`, `now` or `input` without a redeclaration error. The input is parsed with
+     * JSON.parse so a "__proto__" key stays an ordinary property.
+     */
     fun program(code: String, input: JsonObject): String {
-        val globals = inputGlobals(input).joinToString("") { "const $it = input[${stringLiteral(it)}];\n" }
+        val globals = inputGlobals(input).joinToString("") { "  const $it = input[${stringLiteral(it)}];\n" }
         return """
 (function () {
-  var run = (async () => {
+  const input = JSON.parse(${stringLiteral(input.toString())});
+$globals  var run = (async () => {
     "use strict";
-    const input = ${jsLiteral(input.toString())};
-    $globals
 ${code}
   })();
   run.then(__succeed, __fail);
@@ -200,7 +206,7 @@ ${code}
         val trimmed = output.trim()
         if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
             val parsed = runCatching { parser.parseToJsonElement(trimmed) }.getOrNull()
-            if (parsed is JsonObject || parsed is JsonArray) return jsLiteral(parsed.toString())
+            if (parsed is JsonObject || parsed is JsonArray) return "JSON.parse(${stringLiteral(parsed.toString())})"
         }
         return stringLiteral(output)
     }

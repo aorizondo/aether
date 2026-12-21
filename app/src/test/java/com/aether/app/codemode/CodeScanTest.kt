@@ -105,4 +105,13 @@ class CodeScanTest {
         assertTrue(r.errors.isEmpty())
         assertTrue(r.paths.isEmpty())
     }
+
+    @Test
+    fun rejectsGlobalThisThisToolsInternalCallAndIdentifierEscapes() {
+        assertTrue(CodeScan.scan("globalThis.tools.a.b()").errors.isNotEmpty())
+        assertTrue(CodeScan.scan("this.tools.a.b()").errors.isNotEmpty())
+        assertTrue(CodeScan.scan("__call('tools.a.b', {})").errors.isNotEmpty())
+        assertTrue(CodeScan.scan("const t\\u006fols = 1;").errors.isNotEmpty())
+        assertTrue(CodeScan.scan("this.count = 1; const x = this.other;").errors.isEmpty())
+    }
 }

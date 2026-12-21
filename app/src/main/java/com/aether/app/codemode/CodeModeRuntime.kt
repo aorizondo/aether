@@ -20,32 +20,44 @@ import kotlinx.serialization.json.intOrNull
 /**
  * Runs Code Mode programs in a JavaScript isolate. The isolate never calls out: the program queues
  * tool calls, `__pump` hands them to this loop, the host runs them in order, and `__resume` settles
- * the program's promises. The wall-time limit counts time spent in JavaScript only, so a nested
- * call that waits for the user's approval does not use it up.
+ * the program's promises. [CodeLimits.timeoutMs] budgets JavaScript time only; [CodeLimits.wallClockMs]
+ * caps the whole run, including nested calls that wait (for example for the user's approval). On any JavaScript error,
+ * timeout or cancellation only this run's isolate is closed; the shared sandbox is reset only when
+ * it died or ran out of memory.
  */
 class CodeModeRuntime(context: Context) : CodeRunner {
     private val provider = JsSandboxProvider.get(context)
     private val selfTestLock = Mutex()
     private var selfTestDone = false
     private var selfTestVerdict: String? = null
+    private var transientFailure: String? = null
+    private var transientAtNs = 0L
 
     override suspend fun run(code: String, input: JsonObject, host: CodeToolHost, limits: CodeLimits): CodeRunResult {
         if (code.isBlank()) return failure("No code was given.", 0)
         if (code.length > CodeModeProtocol.CODE_MAX_CHARS) return failure("The code is too long (limit ${CodeModeProtocol.CODE_MAX_CHARS} characters).", 0)
+        val inputChars = input.toString().length
+        if (inputChars > CodeModeProtocol.INPUT_MAX_CHARS) {
+            return failure("The input is too large (${inputChars} characters, limit ${CodeModeProtocol.INPUT_MAX_CHARS}).", 0)
+        }
         val scan = CodeScan.scan(code)
         if (scan.errors.isNotEmpty()) return failure("The code was not run: ${scan.errors.joinToString("; ")}.", 0)
         val isolate = try { provider.newIsolate(HEAP_BYTES) }
             catch (e: JsSandboxUnavailableException) { return failure(e.message ?: "The JavaScript sandbox is unavailable.", 0) }
         val counter = IntArray(1)
+        var failed: Throwable? = null
         try {
-            return drive(isolate, code, input, host, limits, counter)
+            return withTimeoutOrNull(limits.wallClockMs) { drive(isolate, code, input, host, limits, counter) }
+                ?: failure("The program ran longer than ${limits.wallClockMs / 1000} seconds overall and was stopped.", counter[0])
+        } catch (e: JsTimeBudgetExceeded) {
+            return failure("The program used more than ${limits.timeoutMs / 1000} seconds of JavaScript time and was stopped.", counter[0])
         } catch (e: CancellationException) {
             throw e
         } catch (e: MemoryLimitExceededException) {
-            provider.reset()
+            failed = e
             return failure("The program used too much memory (limit ${HEAP_BYTES / (1024 * 1024)} MiB) and was stopped.", counter[0])
         } catch (e: SandboxDeadException) {
-            provider.reset()
+            failed = e
             return failure("The JavaScript sandbox stopped unexpectedly. Try again.", counter[0])
         } catch (e: IsolateTerminatedException) {
             return failure("The program was terminated.", counter[0])
@@ -58,11 +70,11 @@ class CodeModeRuntime(context: Context) : CodeRunner {
         } catch (e: Exception) {
             return failure("The JavaScript runtime failed: ${e.message ?: e.javaClass.simpleName}", counter[0])
         } finally {
-            runCatching { isolate.close() }
+            provider.release(isolate, failed)
         }
     }
 
-    private class TimeoutSignal : RuntimeException() {
+    private class JsTimeBudgetExceeded : RuntimeException() {
         override fun fillInStackTrace(): Throwable = this
     }
 
@@ -75,47 +87,46 @@ class CodeModeRuntime(context: Context) : CodeRunner {
         counter: IntArray,
     ): CodeRunResult {
         var budgetNs = limits.timeoutMs * 1_000_000L
+        // Only time inside the isolate counts; nested tool calls run between evaluations.
         suspend fun eval(script: String): PumpMessage {
             val started = System.nanoTime()
             val text = if (budgetNs <= 0) null else withTimeoutOrNull((budgetNs / 1_000_000L).coerceAtLeast(1)) {
                 isolate.evaluateJavaScriptAsync(script).awaitFuture()
             }
             budgetNs -= System.nanoTime() - started
-            if (text == null) throw TimeoutSignal()
+            if (text == null) throw JsTimeBudgetExceeded()
             return CodeModeProtocol.decodePump(text)
         }
         var searches = 0
         val queue = ArrayDeque<PumpCall>()
-        try {
-            var message = eval(CodeModeProtocol.startScript(code, input, host.catalog, limits))
-            while (true) {
-                when (val current = message) {
-                    is PumpMessage.Done -> {
-                        val logs = CodeModeProtocol.clip(current.logs, limits.maxOutputChars)
-                        return if (current.error != null) CodeRunResult(false, null, logs, current.error, counter[0])
-                        else CodeRunResult(true, current.value ?: JsonNull, logs, null, counter[0])
-                    }
-                    is PumpMessage.Calls -> queue.addAll(current.calls)
+        suspend fun execute(next: PumpCall): Pair<Boolean, String> = when {
+            next.path == CodeModeProtocol.SEARCH_PATH ->
+                if (++searches > MAX_SEARCHES) false to "Too many search() calls in one program."
+                else searchResult(host, next.args)
+            counter[0] >= limits.maxCalls -> false to "Tool call limit reached (${limits.maxCalls} per execution)."
+            else -> { counter[0]++; hostCall(host, next) }
+        }
+        var message = eval(CodeModeProtocol.startScript(code, input, host.catalog, limits))
+        while (true) {
+            when (val current = message) {
+                is PumpMessage.Done -> {
+                    // Calls the program issued before it returned (`a(); b(); return`) still run; their results are dropped.
+                    while (true) { execute(queue.removeFirstOrNull() ?: break) }
+                    val logs = CodeModeProtocol.clip(current.logs, limits.maxOutputChars)
+                    return if (current.error != null) CodeRunResult(false, null, logs, current.error, counter[0])
+                    else CodeRunResult(true, current.value ?: JsonNull, logs, null, counter[0])
                 }
-                val next = queue.removeFirstOrNull()
-                if (next == null) {
-                    message = eval("__pump(true);")
-                    continue
-                }
-                val outcome: Pair<Boolean, String> = when {
-                    next.path == CodeModeProtocol.SEARCH_PATH ->
-                        if (++searches > MAX_SEARCHES) false to "Too many search() calls in one program."
-                        else searchResult(host, next.args)
-                    counter[0] >= limits.maxCalls -> false to "Tool call limit reached (${limits.maxCalls} per execution)."
-                    else -> { counter[0]++; hostCall(host, next) }
-                }
-                val literal = if (outcome.first) CodeModeProtocol.resultLiteral(outcome.second, limits.maxResultChars)
-                    else CodeModeProtocol.stringLiteral(CodeModeProtocol.clip(outcome.second, limits.maxResultChars))
-                message = eval(CodeModeProtocol.resumeScript(next.id, outcome.first, literal, block = queue.isEmpty()))
+                is PumpMessage.Calls -> queue.addAll(current.calls)
             }
-        } catch (e: TimeoutSignal) {
-            provider.reset()
-            return CodeRunResult(false, null, "", "The program ran longer than ${limits.timeoutMs / 1000} seconds of JavaScript time and was stopped.", counter[0])
+            val next = queue.removeFirstOrNull()
+            if (next == null) {
+                message = eval("__pump(true);")
+                continue
+            }
+            val outcome = execute(next)
+            val literal = if (outcome.first) CodeModeProtocol.resultLiteral(outcome.second, limits.maxResultChars)
+                else CodeModeProtocol.stringLiteral(CodeModeProtocol.clip(outcome.second, limits.maxResultChars))
+            message = eval(CodeModeProtocol.resumeScript(next.id, outcome.first, literal, block = queue.isEmpty()))
         }
     }
 
@@ -137,19 +148,30 @@ class CodeModeRuntime(context: Context) : CodeRunner {
 
     /**
      * Runs a tiny program that calls a fake tool and `search`, and checks the round trip.
-     * Returns null when Code Mode works on this device, else a short reason. The verdict is kept for the process.
+     * Returns null when Code Mode works on this device, else a short reason. Definite verdicts
+     * (missing WebView feature, wrong round-trip result) are kept for the process; a transient
+     * failure (for example a slow WebView start) is not, and is only retried after a short backoff.
      */
     suspend fun selfTest(): String? = selfTestLock.withLock {
         if (selfTestDone) return@withLock selfTestVerdict
-        val verdict = try { checkRoundTrip() }
+        transientFailure?.let { if (System.nanoTime() - transientAtNs < RETRY_BACKOFF_NS) return@withLock it }
+        val outcome = try { checkRoundTrip() }
             catch (e: CancellationException) { throw e }
-            catch (e: Exception) { "Code Mode self-test failed: ${e.message ?: e.javaClass.simpleName}" }
-        selfTestVerdict = verdict
-        selfTestDone = true
-        verdict
+            catch (e: Exception) { SelfTestOutcome("Code Mode self-test failed: ${e.message ?: e.javaClass.simpleName}", definite = false) }
+        if (outcome.reason == null || outcome.definite || provider.isPermanentlyUnavailable) {
+            selfTestVerdict = outcome.reason
+            selfTestDone = true
+            transientFailure = null
+        } else {
+            transientFailure = outcome.reason
+            transientAtNs = System.nanoTime()
+        }
+        outcome.reason
     }
 
-    private suspend fun checkRoundTrip(): String? {
+    private class SelfTestOutcome(val reason: String?, val definite: Boolean)
+
+    private suspend fun checkRoundTrip(): SelfTestOutcome {
         val entry = CodeToolEntry(
             path = "tools.selftest.echo", name = "mcp__selftest__echo", namespace = "selftest",
             description = "Echo", signature = "tools.selftest.echo(args: { n: number }): Promise<unknown>", readOnly = true,
@@ -168,18 +190,19 @@ class CodeModeRuntime(context: Context) : CodeRunner {
             "const r = await tools.selftest.echo({ n: 1 }); const s = await search('echo'); console.log('ok'); return { sum: r.n + 1, found: s.items.length };",
             JsonObject(emptyMap()), host, CodeLimits(maxCalls = 5, timeoutMs = 10_000),
         )
-        if (!result.ok) return "Code Mode self-test failed: ${result.error}"
+        if (!result.ok) return SelfTestOutcome("Code Mode self-test failed: ${result.error}", definite = false)
         val value = result.value as? JsonObject
         val sum = (value?.get("sum") as? JsonPrimitive)?.intOrNull
         val found = (value?.get("found") as? JsonPrimitive)?.intOrNull
         val sent = (seen?.get("n") as? JsonPrimitive)?.intOrNull
-        if (sum != 3 || found != 1 || sent != 1 || !result.logs.contains("ok")) return "Code Mode self-test returned unexpected results."
-        return null
+        if (sum != 3 || found != 1 || sent != 1 || !result.logs.contains("ok")) return SelfTestOutcome("Code Mode self-test returned unexpected results.", definite = true)
+        return SelfTestOutcome(null, definite = true)
     }
 
     companion object {
         const val HEAP_BYTES = 32L * 1024 * 1024
         private const val MAX_SEARCHES = 200
+        private const val RETRY_BACKOFF_NS = 5_000_000_000L
 
         @Volatile private var instance: CodeModeRuntime? = null
 

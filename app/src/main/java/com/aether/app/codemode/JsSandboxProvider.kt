@@ -32,14 +32,18 @@ internal suspend fun <T> ListenableFuture<T>.awaitFuture(): T = suspendCancellab
 /**
  * The only owner of the app's [JavaScriptSandbox]. androidx.javascriptengine 1.1.0 allows one
  * sandbox per application, so plugin hooks and Code Mode share this connection. It connects
- * lazily, and [reset] closes a dead or suspect connection so the next call reconnects.
+ * lazily, and [release] closes a dead connection so the next call reconnects.
  */
 class JsSandboxProvider private constructor(context: Context) {
     internal val context: Context = context.applicationContext
     private val lock = Mutex()
     private var sandbox: JavaScriptSandbox? = null
+    private val owners = java.util.WeakHashMap<JavaScriptIsolate, JavaScriptSandbox>()
     /** Set when the WebView lacks a required feature; the verdict cannot change within a process. */
-    private var unsupportedReason: String? = null
+    @Volatile private var unsupportedReason: String? = null
+
+    /** True when the device lacks WebView support or a required feature; connection hiccups do not set it. */
+    val isPermanentlyUnavailable: Boolean get() = unsupportedReason != null
 
     /** Why the sandbox cannot be used, or null when it connects and has every required feature. */
     suspend fun unavailableReason(): String? =
@@ -48,18 +52,39 @@ class JsSandboxProvider private constructor(context: Context) {
     /** A fresh isolate with a heap cap. Throws [JsSandboxUnavailableException] when no sandbox can run. */
     suspend fun newIsolate(maxHeapBytes: Long): JavaScriptIsolate {
         val engine = connect()
-        val params = IsolateStartupParameters().apply { setMaxHeapSizeBytes(maxHeapBytes) }
-        return try { engine.createIsolate(params) }
+        val params = IsolateStartupParameters().apply {
+            setMaxHeapSizeBytes(maxHeapBytes)
+            if (engine.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_EVALUATE_WITHOUT_TRANSACTION_LIMIT)) {
+                setMaxEvaluationReturnSizeBytes(MAX_RETURN_BYTES)
+            }
+        }
+        return try { engine.createIsolate(params).also { synchronized(owners) { owners[it] = engine } } }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) {
-            reset()
+            // Only the sandbox this attempt used is suspect; a newer healthy one stays.
+            reset(engine)
             throw JsSandboxUnavailableException("JavaScript sandbox could not create an isolate: ${e.message}")
         }
     }
 
-    /** Closes the shared connection (after a dead sandbox or a timeout); the next call reconnects. */
-    suspend fun reset() {
-        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { lock.withLock { closeLocked() } }
+    /**
+     * Closes [isolate]. When [error] says the whole sandbox died or ran out of memory, also closes the
+     * sandbox that isolate belonged to, so the next call reconnects. Ordinary JavaScript errors, timeouts
+     * and cancellations close only the isolate: the sandbox is shared with every other JavaScript user.
+     */
+    suspend fun release(isolate: JavaScriptIsolate, error: Throwable? = null) {
+        val owner = synchronized(owners) { owners.remove(isolate) }
+        runCatching { isolate.close() }
+        if (owner != null && isSandboxFatal(error)) reset(owner)
+    }
+
+    /** Closes [expected] if it is still the current sandbox; the next call reconnects. A newer sandbox is left alone. */
+    suspend fun reset(expected: JavaScriptSandbox) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            lock.withLock {
+                if (sandbox === expected) closeLocked() else runCatching { expected.close() }
+            }
+        }
     }
 
     private fun closeLocked() {
@@ -71,6 +96,7 @@ class JsSandboxProvider private constructor(context: Context) {
         unsupportedReason?.let { throw JsSandboxUnavailableException(it) }
         sandbox?.let { return@withLock it }
         if (!JavaScriptSandbox.isSupported()) {
+            unsupportedReason = "JavaScript needs a supported Android System WebView. Update WebView."
             throw JsSandboxUnavailableException("JavaScript needs a supported Android System WebView. Update WebView.")
         }
         val created = try { withTimeout(CONNECT_TIMEOUT_MS) { JavaScriptSandbox.createConnectedInstanceAsync(context).awaitFuture() } }
@@ -89,6 +115,12 @@ class JsSandboxProvider private constructor(context: Context) {
 
     companion object {
         private const val CONNECT_TIMEOUT_MS = 5_000L
+        /** Cap on one evaluation's result when the engine lifts the Binder limit. */
+        private const val MAX_RETURN_BYTES = 256 * 1024
+
+        /** True for the failures that mean the sandbox process is gone or unusable. */
+        internal fun isSandboxFatal(error: Throwable?): Boolean =
+            error is androidx.javascriptengine.SandboxDeadException || error is androidx.javascriptengine.MemoryLimitExceededException
         private val REQUIRED_FEATURES = listOf(
             JavaScriptSandbox.JS_FEATURE_PROMISE_RETURN,
             JavaScriptSandbox.JS_FEATURE_ISOLATE_TERMINATION,

@@ -2,6 +2,14 @@ package com.aether.app.codemode
 
 data class CodeScanResult(val paths: List<String>, val errors: List<String>)
 
+/**
+ * Advisory scan of a Code Mode program: it lists the tool paths the code names literally and rejects
+ * obvious ways around them (imports, eval, the Function constructor, computed `tools` access,
+ * `globalThis`, `this.tools`, the internal `__call`, and unicode escapes in identifiers). It is
+ * not a security boundary: JavaScript can always hide access in ways a token scan misses.
+ * The enforcement point is `HeadlessToolHost.call`, which checks the canonical tool path of
+ * every call the program makes.
+ */
 object CodeScan {
     fun scan(code: String): CodeScanResult {
         val lexer = Lexer(code)
@@ -11,6 +19,7 @@ object CodeScan {
         val errors = LinkedHashSet<String>()
         for (i in tokens.indices) {
             val tok = tokens[i]
+            if (tok.kind == Kind.PUNCT && tok.text == "\\") errors.add("unicode escapes in identifiers are not allowed")
             if (tok.kind != Kind.IDENT) continue
             val prev = tokens.getOrNull(i - 1)
             val next = tokens.getOrNull(i + 1)
@@ -22,6 +31,11 @@ object CodeScan {
                 "Function" -> if (next.isPunct("(") || prev.isIdent("new")) {
                     errors.add("Function constructor is not allowed")
                 }
+                "globalThis" -> errors.add("globalThis is not allowed")
+                "this" -> if (next.isPunct(".") || next.isPunct("?.") || next.isPunct("[")) {
+                    if (tokens.getOrNull(i + 2).let { it.isIdent("tools") || it?.kind == Kind.STRING }) errors.add("this.tools is not allowed")
+                }
+                "__call", "__tree", "__pump", "__resume", "__S" -> errors.add("${tok.text} is internal and not allowed")
                 "tools" -> if (!afterMember) scanTools(tokens, i, paths, errors)
             }
         }

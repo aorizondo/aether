@@ -981,15 +981,29 @@ class RunManager(
                 if (st.runningCalls.any { it.id == event.callId })
                     st.copy(packageProgress = st.packageProgress + (event.callId to event.status)) else st
             }
-            is AgentEvent.ApprovalNeeded -> live.update { it.copy(pendingApproval = event.request) }
+            is AgentEvent.ApprovalNeeded -> {
+                live.update { it.copy(pendingApproval = event.request) }
+                // A request completed elsewhere (an unattended timeout) must not leave its card behind.
+                event.request.response.invokeOnCompletion {
+                    live.update { if (it.pendingApproval === event.request) it.copy(pendingApproval = null) else it }
+                }
+            }
             is AgentEvent.QuestionNeeded -> {
                 live.update { it.copy(pendingQuestion = event.request, questionAutoAt = null) }
+                event.request.response.invokeOnCompletion {
+                    live.update { if (it.pendingQuestion === event.request) it.copy(pendingQuestion = null, questionAutoAt = null) else it }
+                }
                 // Only Code questions continue on their own, and only when there is something to recommend.
                 if (QuestionAutoContinue.answer(event.request) != null &&
                     !com.aether.app.data.ConversationConfig.decode(sessions.session(sessionId)?.conversationJson).isChat)
                     watchQuestion(sessionId, event.request)
             }
-            is AgentEvent.EnvironmentNeeded -> live.update { it.copy(pendingEnvironment = event.request) }
+            is AgentEvent.EnvironmentNeeded -> {
+                live.update { it.copy(pendingEnvironment = event.request) }
+                event.request.response.invokeOnCompletion {
+                    live.update { if (it.pendingEnvironment === event.request) it.copy(pendingEnvironment = null) else it }
+                }
+            }
 
             is AgentEvent.ToolMessageCommitted -> sessions.addMessage(sessionId, event.message, turnId)
 
@@ -1169,6 +1183,7 @@ class RunManager(
             val current = live.value
             val pending = current.pendingApproval ?: return false
             if (current.turnId != turnId || pending.call.id != callId) return false
+            if (pending.response.isCompleted) return false
             if (fingerprint != null && RemotePromptIdentity.approval(pending) != fingerprint) return false
             if (!live.compareAndSet(current, current.copy(pendingApproval = null))) continue
             if (allow && remember) synchronized(lock) { grantStore.remember(sessionId, pending.grantKey) }
@@ -1187,6 +1202,7 @@ class RunManager(
             val current = live.value
             val pending = current.pendingQuestion ?: return false
             if (current.turnId != turnId || pending.callId != callId) return false
+            if (pending.response.isCompleted) return false
             if (fingerprint != null && RemotePromptIdentity.question(pending) != fingerprint) return false
             if (!live.compareAndSet(current, current.copy(pendingQuestion = null, questionAutoAt = null))) continue
             return pending.response.complete(answer.ifBlank { "(no answer given)" })
@@ -1233,6 +1249,7 @@ class RunManager(
             val current = live.value
             val pending = current.pendingEnvironment ?: return false
             if (current.turnId != turnId || pending.call.id != callId) return false
+            if (pending.response.isCompleted) return false
             if (fingerprint != null && RemotePromptIdentity.environment(pending) != fingerprint) return false
             if (!live.compareAndSet(current, current.copy(pendingEnvironment = null,
                     installingEnvironment = if (allow) pending else current.installingEnvironment))) continue

@@ -215,6 +215,7 @@ class PluginHooks(private val context: Context, private val shell: ((String) -> 
             for (plugin in active) {
                 val isolate = try { sandboxes.newIsolate(64L * 1024 * 1024) }
                     catch (e: com.aether.app.codemode.JsSandboxUnavailableException) { problem = "Plugin JavaScript hooks: ${e.message}"; break }
+                var failure: Throwable? = null
                 try {
                     val script = """
                         (async function() {
@@ -235,14 +236,14 @@ class PluginHooks(private val context: Context, private val shell: ((String) -> 
                     parsed["deny"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)?.let { result += blocking(hook, plugin, it) }
                     parsed["message"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank)?.let { result += HookResult(messages = listOf("Plugin ${plugin.name}: $it")) }
                 } catch (e: CancellationException) {
-                    if (e !is TimeoutCancellationException) { sandboxes.reset(); throw e }
-                    sandboxes.reset()
+                    // Only this isolate is closed (in finally); the sandbox is shared with Code Mode and other hooks.
+                    if (e !is TimeoutCancellationException) throw e
                     result += HookResult(messages = listOf("Plugin ${plugin.name} timed out in $hook and was skipped."))
                 } catch (e: Exception) {
-                    sandboxes.reset()
+                    failure = e
                     // JS error strings may contain arguments or secrets; expose only the plugin and hook.
                     result += HookResult(messages = listOf("Plugin ${plugin.name} failed in $hook. Check its entry and exported hook functions."))
-                } finally { runCatching { isolate.close() } }
+                } finally { sandboxes.release(isolate, failure) }
             }
             problem?.let { result += HookResult(messages = listOf(it)) }
             result
