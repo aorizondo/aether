@@ -630,7 +630,10 @@ class RunManager(
             val chat = controls.flow(sid).value
             com.aether.app.llm.effectiveFallback(settings.settings.first().fallbackPolicy, chat.fallbackMode, chat.fallbackOverride)
         }
-        val job = appScope.launch(budget + RecoveryLedger(recoveryMessages) + fallback, start = kotlinx.coroutines.CoroutineStart.ATOMIC) {
+        // Automation runs are unattended: approvals and questions nobody answers in time count as a denial.
+        val unattended: kotlin.coroutines.CoroutineContext = if (record.automationRunId != null)
+            com.aether.app.automation.UnattendedRun(15 * 60_000L) else kotlin.coroutines.EmptyCoroutineContext
+        val job = appScope.launch(budget + RecoveryLedger(recoveryMessages) + fallback + unattended, start = kotlinx.coroutines.CoroutineStart.ATOMIC) {
             var promptJob: Job? = null
             var flushJob: Job? = null
             var usageJob: Job? = null
@@ -693,8 +696,11 @@ class RunManager(
                     // Live read: flipping the permission mode mid-run applies
                     // from the very next tool call, not the next message.
                     permissionMode = {
-                        runCatching { settings.settings.first().permissionMode }
+                        val live = runCatching { settings.settings.first().permissionMode }
                             .getOrDefault(permissionMode)
+                        // An automation's own cap (set when it started) never loosens mid-run.
+                        // PermissionMode is declared strictest first.
+                        if (record.automationRunId != null && live.ordinal > permissionMode.ordinal) permissionMode else live
                     },
                     sessionAllowedTools = allowedTools[sid] ?: mutableSetOf(),
                     workspace = runWorkspace,

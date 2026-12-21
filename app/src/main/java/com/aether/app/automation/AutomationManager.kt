@@ -5,86 +5,157 @@ import com.aether.app.AppContainer
 import com.aether.app.RunResultNotification
 import com.aether.app.RunResultNotifications
 import com.aether.app.agent.AgentMode
+import com.aether.app.agent.PermissionMode
+import com.aether.app.codemode.CodeRunner
 import com.aether.app.core.Role
-import com.aether.app.llm.effectiveApiKey
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.time.ZoneId
 import java.time.ZonedDateTime
-import java.util.concurrent.TimeUnit
 
 /** Scheduled automations are best effort: Android may defer work while idle. */
 class AutomationManager(private val c: AppContainer) {
     val repository = AutomationRepository(c.appContext)
     private val work get() = WorkManager.getInstance(c.appContext)
-    private val mutex = Mutex()
+    /** Held while a project is being removed; a fire that finds it locked retries later. */
+    internal val gate = Mutex()
     internal val network = AutomationNetwork(c.appContext)
     internal val connection get() = network.state
-    private fun constraints(task: AutomationTask) = Constraints.Builder()
-        .setRequiredNetworkType(if (task.unmeteredOnly) NetworkType.UNMETERED else NetworkType.CONNECTED).build()
+    internal val scheduler = AutomationScheduler(c, repository)
+    private val setup = AutomationRunSetup(c)
+    internal val agentWake = AgentWake(c, repository, scheduler, setup)
+    internal val runner = AutomationRunner(c, this)
+    private val dispatcher = AutomationEventDispatcher(this)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    fun save(task: AutomationTask) {
-        require(task.title.isNotBlank() && task.prompt.isNotBlank())
-        require(task.hour in 0..23 && task.minute in 0..59)
-        require(task.githubPush != null || (!task.providerId.isNullOrBlank() && !task.model.isNullOrBlank())) {
-            "Choose a model for this automation."
+    /** Late-bound by the app wiring; null means Code Mode is unavailable and code automations fail with a message. */
+    @Volatile var codeRunner: CodeRunner? = null
+    val eventSink: AutomationEventSink get() = dispatcher
+    val waker: AgentWaker get() = agentWake
+
+    /** Stamps legacy automations once (they were approved when created) and re-arms the unified scheduler. */
+    internal val migration: Job = scope.launch(start = CoroutineStart.LAZY) {
+        try {
+            for (task in repository.tasks.value) {
+                if (task.approval == null && task.source?.kind != SourceKind.PLUGIN) {
+                    repository.updateTask(task.id) { it.copy(approval = approvalFor(it, System.currentTimeMillis())) }
+                }
+            }
+            scheduler.rescheduleAll()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // A failed migration must not stop runs; the next app start tries again.
         }
+    }
+
+    init { migration.start() }
+
+    private fun summaryOf(task: AutomationTask): String {
+        val action = task.effectiveAction
+        val what = when (action.type) {
+            ActionType.PROMPT -> "sends a prompt"
+            ActionType.CODE -> "runs code" + if (action.tools.isEmpty()) "" else " (tools: ${action.tools.joinToString()})"
+            ActionType.SHELL -> "runs: " + (action.command ?: "").take(120)
+        }
+        return AutomationSpec.describe(task.effectiveTrigger, ZoneId.systemDefault()) + " · " + what
+    }
+
+    private fun approvalFor(task: AutomationTask, now: Long) =
+        AutomationApproval(AutomationFingerprint.of(task), now, summaryOf(task))
+
+    private fun validate(task: AutomationTask, now: Long) {
+        val action = task.effectiveAction
+        require(task.title.isNotBlank() && (task.prompt.isNotBlank() || task.action != null)) { "Give this automation a title and instructions." }
+        require(task.hour in 0..23 && task.minute in 0..59)
+        val needsModel = task.githubPush == null && when (action.type) {
+            ActionType.PROMPT -> true
+            ActionType.CODE -> false
+            ActionType.SHELL -> action.prompt != null
+        }
+        require(!needsModel || (!task.providerId.isNullOrBlank() && !task.model.isNullOrBlank())) { "Choose a model for this automation." }
         task.githubPush?.let {
             require(it.remoteUrl == com.aether.app.github.gitHubRepositoryUrl(it.remoteUrl) && it.branch.isNotBlank() && it.commitMessage.isNotBlank()) {
                 "Choose a GitHub repository, branch and commit message."
             }
         }
-        if (task.enabled && task.schedule == AutomationSchedule.ONCE) {
-            require((task.scheduledAt ?: 0) > System.currentTimeMillis()) { "Scheduled time must be in the future." }
+        when (action.type) {
+            ActionType.PROMPT -> require(!action.prompt.isNullOrBlank() || task.prompt.isNotBlank()) { "The prompt is empty." }
+            ActionType.CODE -> require(!action.code.isNullOrBlank()) { "The code is empty." }
+            ActionType.SHELL -> require(!action.command.isNullOrBlank()) { "The command is empty." }
         }
+        task.permissionMode?.let { mode ->
+            require(PermissionMode.values().any { it.name == mode }) { "Unknown permission mode \"$mode\"." }
+        }
+        val trigger = task.effectiveTrigger
+        val active = task.effectiveLifecycle == AutomationLifecycle.ACTIVE
+        when (trigger.type) {
+            TriggerType.MANUAL -> Unit
+            TriggerType.AT -> if (active) {
+                val at = requireNotNull(trigger.at) { "Choose a date and time." }
+                require(at > now) { "Scheduled time must be in the future." }
+            }
+            TriggerType.EVERY -> require((trigger.everyMinutes ?: 0) >= AutomationSpec.MIN_EVERY_MINUTES) {
+                "Repeat at least every ${AutomationSpec.MIN_EVERY_MINUTES} minutes."
+            }
+            TriggerType.CRON -> {
+                CronExpression.parse(requireNotNull(trigger.cron) { "Choose a cron schedule." })
+                trigger.tz?.let { ZoneId.of(it) }
+            }
+            TriggerType.EVENT -> require(!trigger.server.isNullOrBlank() && !trigger.event.isNullOrBlank()) {
+                "Choose the MCP server and event to listen to."
+            }
+        }
+    }
+
+    fun save(task: AutomationTask) {
+        val now = System.currentTimeMillis()
+        validate(task, now)
+        var prepared = task
+        // User and agent creation paths already went through the user; plugin automations wait for approve().
+        if (task.source?.kind != SourceKind.PLUGIN) {
+            if (task.approval?.fingerprint != AutomationFingerprint.of(task)) prepared = prepared.copy(approval = approvalFor(task, now))
+        } else if (task.effectiveLifecycle == AutomationLifecycle.ACTIVE && task.approval?.fingerprint != AutomationFingerprint.of(task)) {
+            prepared = prepared.copy(lifecycle = AutomationLifecycle.PENDING_APPROVAL)
+        }
+        prepared = prepared.copy(enabled = prepared.effectiveLifecycle == AutomationLifecycle.ACTIVE)
         fun merge(old: AutomationTask): AutomationTask {
             require(old.activeRun == null || run {
-                old.prompt == task.prompt && old.projectId == task.projectId && old.targetSessionId == task.targetSessionId &&
-                    old.providerId == task.providerId && old.model == task.model
+                old.prompt == prepared.prompt && old.projectId == prepared.projectId && old.targetSessionId == prepared.targetSessionId &&
+                    old.providerId == prepared.providerId && old.model == prepared.model
             }) { "Cancel the unfinished run before changing its instructions or destination." }
-            return task.copy(activeRun = old.activeRun, lastStatus = old.lastStatus, lastMessage = old.lastMessage,
-                lastRunAt = old.lastRunAt, lastSessionId = old.lastSessionId, lastFinishedOccurrence = old.lastFinishedOccurrence)
+            return prepared.copy(activeRun = old.activeRun, lastStatus = old.lastStatus, lastMessage = old.lastMessage,
+                lastRunAt = old.lastRunAt, lastSessionId = old.lastSessionId, lastFinishedOccurrence = old.lastFinishedOccurrence,
+                state = old.state, runCount = old.runCount, failures = old.failures, lastOutcome = old.lastOutcome,
+                lastOutput = old.lastOutput, pendingWake = old.pendingWake,
+                // A changed trigger starts a new schedule; an unchanged one keeps its phase.
+                nextRunAt = if (old.effectiveTrigger == prepared.effectiveTrigger) old.nextRunAt else null)
         }
-        if (repository.updateTask(task.id, ::merge) == null) repository.save(task)
-        val name = "automation-schedule-${task.id}"
-        when {
-            task.enabled && task.schedule == AutomationSchedule.HOURLY -> {
-                val next = nextHourly()
-                repository.updateTask(task.id) { it.copy(nextRunAt = next, scheduledAt = null) }
-                work.enqueueUniquePeriodicWork(name, ExistingPeriodicWorkPolicy.UPDATE,
-                    PeriodicWorkRequestBuilder<AutomationWorker>(1, TimeUnit.HOURS)
-                        .setNextScheduleTimeOverride(next)
-                        .setConstraints(constraints(task))
-                        .setInputData(workDataOf(AutomationWorker.KEY_TASK_ID to task.id, "scheduled" to true, AutomationWorker.KEY_OCCURRENCE to next.toString()))
-                        .build())
-            }
-            task.enabled && task.schedule == AutomationSchedule.DAILY -> {
-                val next = nextDaily(task.hour, task.minute)
-                repository.updateTask(task.id) { it.copy(nextRunAt = next, scheduledAt = null) }
-                work.enqueueUniquePeriodicWork(name, ExistingPeriodicWorkPolicy.UPDATE,
-                    PeriodicWorkRequestBuilder<AutomationWorker>(24, TimeUnit.HOURS)
-                        .setNextScheduleTimeOverride(next)
-                        .setConstraints(constraints(task))
-                        .setInputData(workDataOf(AutomationWorker.KEY_TASK_ID to task.id, "scheduled" to true, AutomationWorker.KEY_OCCURRENCE to next.toString()))
-                        .build())
-            }
-            task.enabled && task.schedule == AutomationSchedule.ONCE -> {
-                val runAt = requireNotNull(task.scheduledAt) { "Choose a date and time." }
-                require(runAt > System.currentTimeMillis()) { "Scheduled time must be in the future." }
-                repository.updateTask(task.id) { it.copy(nextRunAt = runAt) }
-                work.enqueueUniqueWork(name, ExistingWorkPolicy.REPLACE,
-                    OneTimeWorkRequestBuilder<AutomationWorker>()
-                        .setInitialDelay((runAt - System.currentTimeMillis()).coerceAtLeast(0), TimeUnit.MILLISECONDS)
-                        .setConstraints(constraints(task))
-                        .setInputData(workDataOf(AutomationWorker.KEY_TASK_ID to task.id, "scheduled" to true, AutomationWorker.KEY_OCCURRENCE to runAt.toString()))
-                        .build())
-            }
-            else -> {
-                work.cancelUniqueWork(name)
-                repository.updateTask(task.id) { it.copy(nextRunAt = null, scheduledAt = if (task.schedule == AutomationSchedule.ONCE) task.scheduledAt else null) }
-            }
+        val saved = repository.updateTask(task.id, ::merge) ?: prepared.also { repository.save(it) }
+        if (saved.effectiveLifecycle == AutomationLifecycle.ACTIVE && AutomationTiming.isExpired(saved.expiresAt, now)) {
+            repository.updateTask(saved.id) { it.copy(lifecycle = AutomationLifecycle.DONE, enabled = false, nextRunAt = null,
+                lastOutcome = FireOutcome.EXPIRED, lastMessage = "Expired.") }
+            scheduler.cancelDue(saved.id)
+            return
         }
+        if (saved.effectiveLifecycle == AutomationLifecycle.ACTIVE) scheduler.schedule(saved)
+        else { scheduler.cancelDue(saved.id); if (saved.nextRunAt != null) repository.updateTask(saved.id) { it.copy(nextRunAt = null) } }
+    }
+
+    /** Applies [edit], activates the automation and records an approval for exactly what will run. Null when [id] is unknown. */
+    fun approve(id: String, edit: (AutomationTask) -> AutomationTask = { it }): AutomationTask? {
+        val current = repository.task(id) ?: return null
+        val edited = edit(current).copy(id = id)
+        save(edited.copy(lifecycle = AutomationLifecycle.ACTIVE, enabled = true, approval = approvalFor(edited, System.currentTimeMillis())))
+        return repository.task(id)
+    }
+
+    fun decline(id: String) {
+        scheduler.cancel(id)
+        repository.updateTask(id) { it.copy(lifecycle = AutomationLifecycle.PAUSED, enabled = false, approval = null,
+            nextRunAt = null, pendingWake = null) }
     }
 
     fun runNow(id: String) {
@@ -92,56 +163,73 @@ class AutomationManager(private val c: AppContainer) {
         repository.updateTask(id) { it.copy(lastStatus = AutomationStatus.QUEUED, lastFinishedOccurrence = null,
             lastMessage = if (connection.value.allows(task)) "Waiting to start" else connection.value.waitingMessage(task))
         }
-        work.enqueueUniqueWork("automation-run-$id", ExistingWorkPolicy.KEEP,
+        work.enqueueUniqueWork(AutomationScheduler.runName(id), ExistingWorkPolicy.KEEP,
             OneTimeWorkRequestBuilder<AutomationWorker>()
-                .setInputData(workDataOf(AutomationWorker.KEY_TASK_ID to id,
+                .setInputData(workDataOf(AutomationWorker.KEY_TASK_ID to id, AutomationWorker.KEY_KIND to AutomationWorker.KIND_RUN,
                     AutomationWorker.KEY_OCCURRENCE to (task.activeRun?.occurrence ?: java.util.UUID.randomUUID().toString())))
-                .setConstraints(constraints(task))
+                .setConstraints(scheduler.constraints(task))
                 .build())
     }
 
     fun cancel(id: String) {
-        work.cancelUniqueWork("automation-run-$id")
-        work.cancelUniqueWork("automation-schedule-$id")
+        scheduler.cancel(id)
         repository.task(id)?.let { task ->
             task.activeRun?.let { active ->
                 if (c.runManager.controls.flow(active.sessionId).value.automationRunId == active.id) c.runManager.stop(active.sessionId)
                 repository.updateHistory(active.historyId) { it.copy(status = AutomationStatus.CANCELLED,
                     message = "Cancelled", finishedAt = System.currentTimeMillis()) }
             }
-            repository.updateTask(id) { it.copy(enabled = false, nextRunAt = null, activeRun = null,
-                lastStatus = AutomationStatus.CANCELLED, lastMessage = "Cancelled") }
+            repository.updateTask(id) { it.copy(enabled = false, lifecycle = deactivated(it), nextRunAt = null, activeRun = null,
+                pendingWake = null, lastStatus = AutomationStatus.CANCELLED, lastMessage = "Cancelled") }
         }
     }
 
     fun delete(id: String) { cancel(id); repository.delete(id) }
 
+    /** Active becomes paused; done and pending approval stay what they are. */
+    private fun deactivated(task: AutomationTask): AutomationLifecycle? =
+        task.lifecycle?.let { if (it == AutomationLifecycle.ACTIVE) AutomationLifecycle.PAUSED else it }
+
     /** Do not race a worker creating chats or publishing a result during project removal. */
     internal suspend fun <T> withIdleAutomations(action: suspend () -> T): T {
-        check(mutex.tryLock()) { "Wait for the running automation to finish before deleting a project." }
-        try { return action() } finally { mutex.unlock() }
+        val message = "Wait for the running automation to finish before deleting a project."
+        check(gate.tryLock()) { message }
+        val held = mutableListOf<Mutex>()
+        try {
+            for (lock in runner.mutexes()) {
+                check(lock.tryLock()) { message }
+                held += lock
+            }
+            return action()
+        } finally {
+            held.forEach { it.unlock() }
+            gate.unlock()
+        }
     }
 
     fun pause(id: String) {
-        work.cancelUniqueWork("automation-run-$id")
-        work.cancelUniqueWork("automation-schedule-$id")
+        work.cancelUniqueWork(AutomationScheduler.runName(id))
+        scheduler.cancelDue(id)
         repository.task(id)?.let { task ->
-            repository.updateTask(id) { it.copy(enabled = false, nextRunAt = null, lastStatus = AutomationStatus.PAUSED, lastMessage = "Paused") }
+            repository.updateTask(id) { it.copy(enabled = false, lifecycle = deactivated(it), nextRunAt = null, pendingWake = null,
+                lastStatus = AutomationStatus.PAUSED, lastMessage = "Paused") }
         }
     }
 
     fun resumeSchedule(id: String) {
         val task = repository.task(id) ?: return
-        if (task.activeRun != null || task.schedule == AutomationSchedule.ONCE && (task.scheduledAt ?: 0) <= System.currentTimeMillis()) {
-            repository.updateTask(id) { it.copy(enabled = true) }
+        if (task.effectiveLifecycle == AutomationLifecycle.PENDING_APPROVAL) return
+        val trigger = task.effectiveTrigger
+        if (task.activeRun != null || trigger.type == TriggerType.AT && (trigger.at ?: 0) <= System.currentTimeMillis()) {
+            repository.updateTask(id) { it.copy(enabled = true, lifecycle = it.lifecycle?.let { AutomationLifecycle.ACTIVE }) }
             runNow(id)
         } else {
             repository.updateTask(id) { it.copy(lastStatus = AutomationStatus.IDLE, lastMessage = null) }
-            save(requireNotNull(repository.task(id)).copy(enabled = true))
+            save(requireNotNull(repository.task(id)).copy(enabled = true, lifecycle = task.lifecycle?.let { AutomationLifecycle.ACTIVE }))
         }
     }
 
-    internal suspend fun execute(id: String, scheduled: Boolean = false, occurrence: String = java.util.UUID.randomUUID().toString()): AutomationOutcome = mutex.withLock {
+    internal suspend fun execute(id: String, scheduled: Boolean = false, occurrence: String = java.util.UUID.randomUUID().toString()): AutomationOutcome = runner.mutex(id).withLock {
         val task = repository.task(id) ?: return@withLock AutomationOutcome.DONE
         if (scheduled && !task.enabled || task.lastFinishedOccurrence == occurrence) return@withLock AutomationOutcome.DONE
         if (scheduled && task.activeRun == null && task.nextRunAt?.let { it > System.currentTimeMillis() } == true) {
@@ -196,13 +284,10 @@ class AutomationManager(private val c: AppContainer) {
         }
         var finished = false
         try {
-            val project = c.workspace.projects.first().firstOrNull { it.id == task.projectId }
-                ?: error("Workspace was removed. Edit this schedule.")
-            val fs = c.workspace.fsFor(project)
-            val target = destination?.let { c.sessions.session(it) ?: error("Chat was removed. Choose another chat.") }
-            check(target == null || target.projectId == task.projectId) { "This chat's workspace changed. Edit this schedule." }
+            val fs = setup.workspaceFor(task)
+            setup.validateTarget(task, destination)
             if (run == null) {
-                val sid = destination ?: c.sessions.createSession(task.title, task.projectId)
+                val sid = destination ?: setup.createChat(task)
                 val state = AutomationRun(occurrence = occurrence, sessionId = sid)
                 saveRun(state)
             }
@@ -225,24 +310,13 @@ class AutomationManager(private val c: AppContainer) {
                 finished = true
                 return@withLock AutomationOutcome.DONE
             }
-            c.mcp.pendingTrustItems(fs).takeIf { it.isNotEmpty() }?.let { pending ->
-                error(c.appContext.getString(com.aether.app.R.string.trust_needs_approval, pending.joinToString(", ") { it.name }))
-            }
+            setup.checkTrust(fs)
             val settings = c.settings.settings.first()
-            val provider = c.providers.providers.first().firstOrNull { it.id == task.providerId }
-                ?: error("The saved provider is unavailable. Choose another model.")
-            val model = task.model?.takeIf { it.isNotBlank() } ?: error("Choose a model for this schedule.")
-            val key = if (provider.id == com.aether.app.llm.AetherProvider.ID) c.providers.aetherApiKey()
-                else provider.effectiveApiKey(c.providers.apiKey(provider.id)).takeIf { it.isNotBlank() }
-                    ?: error("Sign in or add credentials for the saved provider.")
+            val resolved = setup.resolveModel(task)
+            val provider = resolved.provider
+            val model = resolved.model
+            val key = resolved.key
             runKey = key
-            if (provider.id == com.aether.app.llm.AetherProvider.ID) {
-                if (c.providers.wire(model) == null && !com.aether.app.llm.AetherProvider.isPooled(model) &&
-                    c.providers.customModels(provider.id).any { it.id == model }) {
-                    com.aether.app.llm.AetherProvider.probeWire(model, key)?.let { c.providers.pinWire(model, it.name) }
-                }
-                com.aether.app.llm.AetherProvider.pins = c.providers.aetherWires.first()
-            }
             val attempts = if (task.checkCommand.isBlank()) 1 else task.maxAttempts.coerceIn(1, 20)
             while (requireNotNull(run).attempt <= attempts) {
                 currentCoroutineContext().ensureActive()
@@ -345,9 +419,7 @@ class AutomationManager(private val c: AppContainer) {
                 val key = runKey
                 if (active != null && key != null) c.runManager.finishScheduledRun(active.sessionId, active.id, key)
             }
-            if (finished && scheduled) repository.task(id)?.takeIf { it.enabled }?.let { current ->
-                if (current.schedule == AutomationSchedule.DAILY || current.schedule == AutomationSchedule.HOURLY) save(current)
-            }
+            // Re-arming the next timer is the runner's job once a timer fire finishes.
         }
     }
 

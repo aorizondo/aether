@@ -68,6 +68,8 @@ internal object AutomationCodec {
 
     class Decoded(val tasks: List<AutomationTask>, val corrupt: List<JsonElement>)
 
+    private val taskSerializer = ListSerializer(AutomationTask.serializer())
+
     fun encodeTasks(tasks: List<AutomationTask>): String = json.encodeToString(taskSerializer, tasks)
 
     /** Decodes element by element; what cannot be decoded is returned in [Decoded.corrupt], never dropped. */
