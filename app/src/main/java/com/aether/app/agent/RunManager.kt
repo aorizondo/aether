@@ -626,6 +626,7 @@ class RunManager(
             RunRecovery.context(historyFor(sid).second.withoutSubagentTurns(), record)
         }
         var end: RunFollowUps.End? = null
+        var runEvent: com.aether.app.events.AppEvent? = null
         val startSignal = CompletableDeferred<Unit>()
         // Enter try/finally even if a stop lands before the worker is scheduled.
         val fallback = com.aether.app.llm.FallbackRun(record.fallbackPrimary) {
@@ -822,6 +823,15 @@ class RunManager(
                     // A goal that will be checked notifies once it is met or stops, not after every turn.
                     val goalPending = completed && mode != AgentMode.PLAN && record.automationRunId == null &&
                         !hasActiveSubagents(sid) && controls.flow(sid).value.let { it.goal?.checking == true && it.queue.isEmpty() }
+                    runEvent = runCatching {
+                        com.aether.app.events.RunEvents.of(
+                            sessionId = sid, projectId = sessions.session(sid)?.projectId,
+                            chatTitle = sessions.session(sid)?.title, isChat = conversation.isChat, mode = mode.name,
+                            initialPromptId = record.initialPromptId, durationMs = usage.third, tokens = usage.first,
+                            completed = completed, cancelled = cancelled, goalPending = goalPending,
+                            automationRunId = record.automationRunId,
+                            reason = controls.flow(sid).value.reason ?: live.value.error)
+                    }.getOrNull()
                     val result = if (notifyOnFinish && !goalPending) notifyFinished(sid, if (completed) live.value.error else
                         controls.flow(sid).value.reason ?: "Task paused") else null
                     end = RunFollowUps.End(sid, runId,
@@ -835,6 +845,8 @@ class RunManager(
         }
         job.invokeOnCompletion {
             synchronized(lock) { if (jobs[sid] === job) jobs.remove(sid) }
+            // Before the early returns below, so a wake aimed at this chat is not needlessly busy.
+            runEvent?.let { event -> runCatching { appEvents.emit(event) } }
             val ended = end ?: return@invokeOnCompletion
             if (record.automationRunId != null) return@invokeOnCompletion
             val successor = appScope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
