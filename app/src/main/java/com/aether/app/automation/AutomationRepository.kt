@@ -58,6 +58,8 @@ data class AutomationTask(
     val timeoutMs: Long? = null,
     val permissionMode: String? = null, // a PermissionMode name
     val pendingWake: PendingWake? = null,
+    val finishedOccurrences: List<String> = emptyList(), // the last few finished occurrences, newest last
+    val startedOccurrence: String? = null,              // a PROMPT occurrence whose wake was already handed to the agent
 )
 
 /** Pure JSON encoding of the stored automation data, kept free of Android types for unit tests. */

@@ -87,17 +87,34 @@ internal object WakeText {
     }
 
     /** Adds a busy wake to what already waits: at most 3 event blocks and 16 KiB in total. */
-    fun mergePending(existing: PendingWake?, prompt: String, eventBlock: String?, now: Long): PendingWake {
-        if (existing == null) return PendingWake(compose(prompt, eventBlock), now, 0)
-        if (eventBlock == null) return existing
-        val text = existing.prompt
-        if (text.contains(eventBlock)) return existing
+    fun mergePending(existing: PendingWake?, prompt: String, eventBlock: String?, now: Long, manual: Boolean = false): PendingWake {
+        if (existing == null) return PendingWake(prompt, now, 0, listOfNotNull(eventBlock), manual = manual)
+        val base = if (manual && !existing.manual) existing.copy(manual = true) else existing
+        if (eventBlock == null) return base
+        if (eventBlock in base.blocks || base.prompt.contains(eventBlock)) return base
+        val text = pendingText(base)
         val extra = "\n\n".length + utf8Size(eventBlock)
-        if (countBlocks(text) >= PENDING_MAX_BLOCKS || utf8Size(text) + extra > PENDING_MAX_BYTES) {
-            if (text.endsWith(DROPPED_NOTE) || utf8Size(text) + 2 + utf8Size(DROPPED_NOTE) > PENDING_MAX_BYTES) return existing
-            return existing.copy(prompt = text + "\n\n" + DROPPED_NOTE)
+        if (countBlocks(base.prompt) + base.blocks.size >= PENDING_MAX_BLOCKS || utf8Size(text) + extra > PENDING_MAX_BYTES) {
+            if (base.dropped || utf8Size(text) + 2 + utf8Size(DROPPED_NOTE) > PENDING_MAX_BYTES) return base
+            return base.copy(dropped = true)
         }
-        return existing.copy(prompt = text + "\n\n" + eventBlock)
+        return base.copy(blocks = base.blocks + eventBlock)
+    }
+
+    /** The text a queued wake sends: the automation prompt, then the event blocks, then the drop note. */
+    fun pendingText(pending: PendingWake): String = buildString {
+        append(pending.prompt)
+        pending.blocks.forEach { append("\n\n").append(it) }
+        if (pending.dropped) append("\n\n").append(DROPPED_NOTE)
+    }
+
+    /** What is still queued after [delivered] was sent: only events merged meanwhile, or null when nothing is left. */
+    fun remainder(current: PendingWake?, delivered: PendingWake): PendingWake? {
+        if (current == null || current == delivered) return null
+        val blocks = current.blocks.filterNot { it in delivered.blocks }
+        val dropped = current.dropped && !delivered.dropped
+        if (blocks.isEmpty() && !dropped) return null
+        return current.copy(blocks = blocks, dropped = dropped, attempts = 0)
     }
 
     fun backoffMs(attempts: Int): Long = minOf(BACKOFF_START_MS shl attempts.coerceIn(0, 10), BACKOFF_MAX_MS)
@@ -225,7 +242,9 @@ internal class AgentWake(
     private fun queue(task: AutomationTask, request: WakeRequest) {
         val now = System.currentTimeMillis()
         repository.updateTask(task.id) {
-            it.copy(pendingWake = WakeText.mergePending(it.pendingWake, request.prompt, request.eventBlock, now))
+            // Only a manual run can reach a paused automation, so its queued wake is marked and survives the pause check.
+            it.copy(pendingWake = WakeText.mergePending(it.pendingWake, request.prompt, request.eventBlock, now,
+                manual = it.effectiveLifecycle == AutomationLifecycle.PAUSED))
         }
         scheduleWake(task, 0, ExistingWorkPolicy.KEEP)
     }
@@ -241,12 +260,9 @@ internal class AgentWake(
                 .build())
     }
 
-    /** Clears the queued wake only if it is still the one that was delivered; an event merged meanwhile survives. */
+    /** Removes what was delivered from the queued wake; an event merged meanwhile stays queued and is not sent twice. */
     private fun clearPending(id: String, delivered: PendingWake, change: (AutomationTask) -> AutomationTask = { it }): AutomationTask? =
-        repository.updateTask(id) { cur ->
-            val next = change(cur)
-            if (cur.pendingWake == delivered) next.copy(pendingWake = null) else next
-        }
+        repository.updateTask(id) { cur -> change(cur).copy(pendingWake = WakeText.remainder(cur.pendingWake, delivered)) }
 
     /** One retry of a queued wake: RETRY while the agent is still busy (re-armed with an explicit delay), DONE otherwise. */
     suspend fun retryPending(id: String): AutomationOutcome {
@@ -254,8 +270,17 @@ internal class AgentWake(
         val pending = task.pendingWake ?: return AutomationOutcome.DONE
         val now = System.currentTimeMillis()
         // A finished (DONE) automation still delivers what it queued, such as "remind me at 9"; only paused or unapproved ones drop it.
-        if (task.effectiveLifecycle == AutomationLifecycle.PAUSED || task.effectiveLifecycle == AutomationLifecycle.PENDING_APPROVAL) {
+        // A wake queued by a manual run is still delivered when the automation was paused meanwhile.
+        val dropped = task.effectiveLifecycle == AutomationLifecycle.PENDING_APPROVAL ||
+            task.effectiveLifecycle == AutomationLifecycle.PAUSED && !pending.manual
+        if (dropped) {
             clearPending(id, pending)
+            return AutomationOutcome.DONE
+        }
+        if (AutomationTiming.isExpired(task.expiresAt, now)) {
+            val message = "Expired before the agent was free."
+            val updated = clearPending(id, pending) { it.copy(lastOutcome = FireOutcome.EXPIRED, lastMessage = message) }
+            recordHistory(repository, updated ?: task, pending.firstAt, now, AutomationStatus.IDLE, message, null)
             return AutomationOutcome.DONE
         }
         if (WakeText.shouldGiveUp(pending, now)) {
@@ -264,7 +289,7 @@ internal class AgentWake(
             recordHistory(repository, updated ?: task, pending.firstAt, now, AutomationStatus.IDLE, message, null)
             return AutomationOutcome.DONE
         }
-        val result = deliver(WakeRequest(id, pending.prompt, "wake-${pending.firstAt}"), retry = true)
+        val result = deliver(WakeRequest(id, WakeText.pendingText(pending), "wake-${pending.firstAt}"), retry = true)
         when (result.status) {
             WakeStatus.BUSY -> {
                 val updated = repository.updateTask(id) { it.copy(pendingWake = it.pendingWake?.copy(attempts = it.pendingWake.attempts + 1)) }

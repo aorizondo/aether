@@ -214,13 +214,17 @@ internal class AutomationRunner(private val c: AppContainer, private val manager
         return AutomationOutcome.DONE
     }
 
+    /**
+     * Delivery is at-most-once for PROMPT (the occurrence is marked started before the wake is handed over) and
+     * at-least-once for CODE and SHELL: a run cut off before it is recorded as finished runs again on retry.
+     */
     private suspend fun runNew(id: String, source: FireSource, event: AutomationEventInput?, due: Long?, occurrence: String) {
         // Re-read under the lock: the previous run may have changed state, lifecycle or the schedule.
         val task = repository.task(id) ?: return
         val startedAt = System.currentTimeMillis()
         // The read in fire() is older than the wait for this lock: lifecycle, expiry and approval may have changed since.
         precheck(task, source, startedAt)?.let { return }
-        if (occurrenceFinished(task.lastFinishedOccurrence, occurrence)) {
+        if (occurrenceFinished(task.lastFinishedOccurrence, task.finishedOccurrences, occurrence)) {
             // A retry of an occurrence that already ran must not run it again; only re-arm the chain.
             if (source == FireSource.DUE) manager.scheduler.schedule(task)
             return
@@ -235,9 +239,14 @@ internal class AutomationRunner(private val c: AppContainer, private val manager
             missed = AutomationTiming.catchUp(trigger, dueAt, startedAt, zone).skipped
         }
         val action = task.effectiveAction
+        // A PROMPT occurrence whose wake was already handed over (the run was cut off before it was recorded) counts as
+        // fired: the detached agent run is going, so a retry must not deliver or queue a second wake.
+        val alreadyStarted = action.type == ActionType.PROMPT && task.startedOccurrence == occurrence
+        if (action.type == ActionType.PROMPT && !alreadyStarted) repository.updateTask(id) { it.copy(startedOccurrence = occurrence) }
         val result = try {
             when (action.type) {
-                ActionType.PROMPT -> runPrompt(task, action, occurrence, event)
+                ActionType.PROMPT -> if (alreadyStarted) ActionResult(FireOutcome.FIRED, null, "The agent was already started for this run.")
+                    else runPrompt(task, action, occurrence, event)
                 ActionType.CODE -> runCode(task, action, occurrence, event, startedAt)
                 ActionType.SHELL -> runShell(task, action, occurrence)
             }
@@ -271,6 +280,8 @@ internal class AutomationRunner(private val c: AppContainer, private val manager
                 state = if (result.commitState) result.state else cur.state,
                 // Recorded together with the next due, so a crash can neither repeat this occurrence nor lose the chain.
                 lastFinishedOccurrence = occurrence,
+                finishedOccurrences = rememberOccurrence(cur.finishedOccurrences, occurrence),
+                startedOccurrence = if (cur.startedOccurrence == occurrence) null else cur.startedOccurrence,
             )
             when {
                 ended -> next.copy(lifecycle = AutomationLifecycle.DONE, enabled = false, nextRunAt = null)

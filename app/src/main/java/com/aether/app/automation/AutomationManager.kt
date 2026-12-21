@@ -136,6 +136,7 @@ class AutomationManager(private val c: AppContainer) {
                 state = if (sameContent) old.state else null, runCount = if (sameContent) old.runCount else 0,
                 failures = if (sameContent) old.failures else 0, lastOutcome = old.lastOutcome,
                 lastOutput = old.lastOutput, pendingWake = old.pendingWake,
+                finishedOccurrences = old.finishedOccurrences, startedOccurrence = old.startedOccurrence,
                 // A changed trigger starts a new schedule; an unchanged one keeps its phase.
                 nextRunAt = if (old.effectiveTrigger == prepared.effectiveTrigger) old.nextRunAt else null)
         }
@@ -356,7 +357,8 @@ class AutomationManager(private val c: AppContainer) {
                                 workspaceOverride = fs, notifyOnFinish = false, onlyIfIdle = true, automationRunId = active.id)
                             saveRun(active.copy(agentStarted = true))
                         }
-                        AutomationRecovery.RESUME -> c.runManager.resumeTask(session, key, active.id, notifyOnFinish = false)
+                        AutomationRecovery.RESUME -> c.runManager.resumeTask(session, key, active.id, notifyOnFinish = false,
+                            permissionMode = unattendedPermissionMode(settings.permissionMode.name, task))
                         AutomationRecovery.FINISHED -> Unit
                         AutomationRecovery.CANCELLED -> {
                             status(AutomationStatus.CANCELLED, "Stopped in chat", true); finished = true

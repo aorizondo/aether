@@ -59,7 +59,14 @@ data class AutomationSource(
 data class AutomationApproval(val fingerprint: String, val approvedAt: Long, val summary: String = "")
 
 @Serializable
-data class PendingWake(val prompt: String, val firstAt: Long, val attempts: Int = 0)
+data class PendingWake(
+    val prompt: String,                          // the automation's own prompt (older builds stored the composed text here)
+    val firstAt: Long,
+    val attempts: Int = 0,
+    val blocks: List<String> = emptyList(),      // fenced event blocks merged while the agent was busy
+    val dropped: Boolean = false,                // more events arrived than fit and were dropped
+    val manual: Boolean = false,                 // queued by a manual run, so it is delivered even when paused
+)
 
 val AutomationTask.effectiveTrigger: AutomationTrigger
     get() = trigger ?: when (schedule) {
@@ -102,8 +109,16 @@ internal fun unattendedPermissionMode(appMode: String?, task: AutomationTask): P
     return runCatching { PermissionMode.valueOf(name) }.getOrDefault(PermissionMode.CONFIRM_ALL)
 }
 
+/** How many finished occurrences are remembered, so a manual run in between cannot make a due run repeat. */
+internal const val FINISHED_OCCURRENCES_KEPT = 8
+
 /** True when this occurrence already finished, so a retry or a duplicate fire must not run it again. */
-internal fun occurrenceFinished(lastFinished: String?, occurrence: String): Boolean = lastFinished != null && lastFinished == occurrence
+internal fun occurrenceFinished(lastFinished: String?, recent: List<String>, occurrence: String): Boolean =
+    lastFinished == occurrence || occurrence in recent
+
+/** The bounded list of finished occurrences with [occurrence] added last. */
+internal fun rememberOccurrence(recent: List<String>, occurrence: String): List<String> =
+    (recent.filterNot { it == occurrence } + occurrence).takeLast(FINISHED_OCCURRENCES_KEPT)
 
 /** Legacy automations were approved when created; they are stamped once, and a later decline must stick. */
 internal fun needsLegacyApprovalStamp(task: AutomationTask, alreadyStamped: Boolean): Boolean =

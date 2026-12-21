@@ -1437,7 +1437,9 @@ class RunManager(
             }
         }
 
-    suspend fun resumeTask(sessionId: String, apiKey: String, automationRunId: String? = null, notifyOnFinish: Boolean = true) {
+    /** [permissionMode] overrides the app setting; automations pass the mode their approval showed. */
+    suspend fun resumeTask(sessionId: String, apiKey: String, automationRunId: String? = null, notifyOnFinish: Boolean = true,
+        permissionMode: PermissionMode? = null) {
         check(!isRunning(sessionId)) { "Task is already running" }
         val saved = controls.flow(sessionId).value
         check(saved.resumable) { "No interrupted task to resume" }
@@ -1445,7 +1447,7 @@ class RunManager(
         TaskBudget(saved.limits, saved.usedTokens, saved.usedCost, saved.elapsedMs).check()
         val fs = workspace.forSession(sessionId)
         require(fs.displayPath == saved.workspacePath) { "The original workspace has changed" }
-        startRun(sessionId, "", emptyList(), config, apiKey, settings.settings.first().permissionMode,
+        startRun(sessionId, "", emptyList(), config, apiKey, permissionMode ?: settings.settings.first().permissionMode,
             AgentMode.valueOf(saved.mode), saved.maxOutput, saved.maxContext,
             ThinkingLevel.valueOf(saved.thinking), saved.maxIterations, workspaceOverride = fs, resume = true,
             onlyIfIdle = true, automationRunId = automationRunId, notifyOnFinish = notifyOnFinish,

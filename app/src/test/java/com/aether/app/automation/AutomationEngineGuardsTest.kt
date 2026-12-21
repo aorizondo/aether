@@ -45,9 +45,32 @@ class AutomationEngineGuardsTest {
     }
 
     @Test fun `a finished occurrence is skipped on entry`() {
-        assertTrue(occurrenceFinished("123", "123"))
-        assertFalse(occurrenceFinished("122", "123"))
-        assertFalse(occurrenceFinished(null, "123"))
+        assertTrue(occurrenceFinished("123", emptyList(), "123"))
+        assertFalse(occurrenceFinished("122", emptyList(), "123"))
+        assertFalse(occurrenceFinished(null, emptyList(), "123"))
+    }
+
+    @Test fun `a manual run between a due run and its retry does not let the due run repeat`() {
+        var recent = rememberOccurrence(emptyList(), "due-1")
+        recent = rememberOccurrence(recent, "manual-uuid")
+        // The single last value is now the manual run, but the due run is still remembered.
+        assertTrue(occurrenceFinished("manual-uuid", recent, "due-1"))
+    }
+
+    @Test fun `remembered occurrences are bounded and keep the newest`() {
+        var recent = emptyList<String>()
+        for (i in 1..20) recent = rememberOccurrence(recent, "o$i")
+        assertEquals(FINISHED_OCCURRENCES_KEPT, recent.size)
+        assertEquals("o20", recent.last())
+        assertFalse("o1" in recent)
+        assertEquals(recent, rememberOccurrence(recent, "o20"))
+    }
+
+    @Test fun `cold start keeps queued work unless the recomputed due changed`() {
+        assertTrue(AutomationTiming.keepPendingWork(pending = null, computed = 500, now = 100))
+        assertTrue(AutomationTiming.keepPendingWork(pending = 500, computed = 500, now = 100))
+        assertTrue(AutomationTiming.keepPendingWork(pending = 50, computed = 900, now = 100))
+        assertFalse(AutomationTiming.keepPendingWork(pending = 500, computed = 900, now = 100))
     }
 
     @Test fun `legacy stamping happens once and never undoes a decline`() {

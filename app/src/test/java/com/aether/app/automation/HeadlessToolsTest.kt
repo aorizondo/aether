@@ -1,6 +1,5 @@
 package com.aether.app.automation
 
-import com.aether.app.agent.PermissionMode
 import com.aether.app.codemode.CodeToolEntry
 import com.aether.app.config.AetherConfig
 import com.aether.app.config.ConfigCommandHook
@@ -95,12 +94,5 @@ class HeadlessToolsTest {
         val capped = HeadlessTools.capOutput("x".repeat(HeadlessTools.MAX_OUTPUT_CHARS + 10))
         assertTrue(capped.startsWith("x".repeat(HeadlessTools.MAX_OUTPUT_CHARS)))
         assertTrue(capped.endsWith("characters]"))
-    }
-
-    @Test
-    fun effectiveModeIsTheStricter() {
-        assertEquals(PermissionMode.CONFIRM_RISKY, HeadlessTools.effectiveMode("FULL_AUTO", "CONFIRM_RISKY"))
-        assertEquals(PermissionMode.FULL_AUTO, HeadlessTools.effectiveMode("FULL_AUTO", null))
-        assertEquals(PermissionMode.CONFIRM_ALL, HeadlessTools.effectiveMode("FULL_AUTO", "bogus"))
     }
 }

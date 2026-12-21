@@ -99,6 +99,13 @@ internal object AutomationTiming {
         TriggerType.MANUAL, TriggerType.AT, TriggerType.EVENT -> CatchUp(null, 0)
     }
 
+    /**
+     * Cold start: whether the work already queued for [pending] stays. It does when nothing is recorded, when the due
+     * already passed (it still runs once), or when the recomputed due is the same; a changed zone or clock replaces it.
+     */
+    fun keepPendingWork(pending: Long?, computed: Long?, now: Long): Boolean =
+        pending == null || computed == null || pending <= now || pending == computed
+
     fun isExpired(expiresAt: Long?, now: Long): Boolean = expiresAt != null && now >= expiresAt
 }
 
@@ -158,8 +165,11 @@ internal class AutomationScheduler(private val c: AppContainer, private val repo
             work.cancelUniqueWork(legacyName(task.id))
             if (task.effectiveLifecycle != AutomationLifecycle.ACTIVE) continue
             // KEEP: work that already exists (maybe running right now) stays; a due that passed while the app was away
-            // still runs once (as LATE) instead of being skipped. Finished or failed work is enqueued again.
-            schedule(task, now, ExistingWorkPolicy.KEEP)
+            // still runs once (as LATE) instead of being skipped. Finished or failed work is enqueued again. A due that
+            // no longer matches the recomputed one (time zone or clock change) is replaced.
+            val computed = if (AutomationTiming.isExpired(task.expiresAt, now)) null else AutomationTiming.nextDue(task, now)
+            val keep = AutomationTiming.keepPendingWork(task.nextRunAt, computed, now)
+            schedule(task, now, if (keep) ExistingWorkPolicy.KEEP else ExistingWorkPolicy.REPLACE)
         }
     }
 

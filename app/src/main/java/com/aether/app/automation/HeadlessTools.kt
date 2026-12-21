@@ -74,12 +74,6 @@ object HeadlessTools {
         }
     }
 
-    /** The stricter of the app setting and the automation's mode; unparsable names count as the strictest. */
-    internal fun effectiveMode(appMode: String?, automationMode: String?): PermissionMode {
-        val name = stricterPermissionMode(appMode, automationMode) ?: return PermissionMode.CONFIRM_ALL
-        return runCatching { PermissionMode.valueOf(name) }.getOrDefault(PermissionMode.CONFIRM_ALL)
-    }
-
     /** Canonical `tools.ns.name` form of each approved path; entries that do not parse are dropped. */
     internal fun authorizedPaths(paths: List<String>): Set<String> =
         paths.mapNotNull { canonical(it) }.toSet()
